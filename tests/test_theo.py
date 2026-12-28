@@ -309,6 +309,54 @@ def fetch_stock(symbol: str) -> str:
         self.assertTrue((self.base / "plugins_staging" / "stock_demo.py").exists())
         self.assertTrue((self.base / "plugins_staging" / "stock_demo.meta.json").exists())
 
+    def test_pypi_mapping_and_safe_package_installer(self) -> None:
+        self.assertEqual(PluginManager.resolve_pypi_package("kasa"), "python-kasa")
+        self.assertEqual(PluginManager.resolve_pypi_package("bs4"), "beautifulsoup4")
+        self.assertEqual(PluginManager.resolve_pypi_package("requests"), "requests")
+
+        # Reject flags / shell injection attempts
+        bad = PluginManager.install_packages(["--index-url=https://evil.example"])
+        self.assertFalse(bad["ok"])
+        bad2 = PluginManager.install_packages(["pkg; rm -rf /"])
+        self.assertFalse(bad2["ok"])
+
+        # Reject unsupported *args in plugin signature at approval time
+        varargs_plugin = '''
+def bad_sig(*args: str) -> str:
+    """Uses unsupported varargs."""
+    return ",".join(args)
+'''
+        staged = self.pm.stage_plugin("varargs_bad", varargs_plugin, "bad sig")
+        self.assertTrue(staged["ok"])
+        res = self.pm.approve_plugin("varargs_bad")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("kept_staged"))
+        self.assertIn("*args", res["error"])
+
+        # Mock successful dep install + approval
+        with (
+            patch.object(
+                PluginManager,
+                "install_packages",
+                return_value={"ok": True, "installed": ["python-kasa"], "output": ""},
+            ) as mock_install,
+        ):
+            code = '''
+def greet(name: str) -> str:
+    """Say hi."""
+    return f"hi {name}"
+'''
+            self.pm.stage_plugin("greet_ok", code, "Greets user")
+            meta_path = self.base / "plugins_staging" / "greet_ok.meta.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["missing_deps"] = ["kasa"]
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            approved = self.pm.approve_plugin_with_deps("greet_ok")
+            self.assertTrue(approved["ok"], approved)
+            self.assertEqual(approved["installed_packages"], ["python-kasa"])
+            mock_install.assert_called_once_with(["kasa"])
+
     def test_runtime_plugin_crash_is_contained(self) -> None:
         self.pm.stage_plugin("crash_test", CRASHING_PLUGIN, "Crashes intentionally")
         approved = self.pm.approve_plugin("crash_test")

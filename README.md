@@ -47,6 +47,7 @@ Useful flags:
 ```bash
 ./start.sh --cli      # Run locally in terminal mode (only prompts for Gemini API key)
 ./start.sh --voice    # Run Gemini Live real-time voice UI at http://127.0.0.1:8765
+./start.sh --doctor   # Run local diagnostics (env, SQLite/FTS5, git, plugins, MCP)
 ./start.sh --setup    # Re-run the setup wizard anytime to update settings
 ```
 

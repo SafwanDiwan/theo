@@ -27,6 +27,24 @@ from src.memory import MemoryStore
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+MODULE_TO_PYPI: dict[str, str] = {
+    "kasa": "python-kasa",
+    "bs4": "beautifulsoup4",
+    "yaml": "pyyaml",
+    "dotenv": "python-dotenv",
+    "PIL": "pillow",
+    "cv2": "opencv-python",
+    "sklearn": "scikit-learn",
+    "jwt": "pyjwt",
+    "dateutil": "python-dateutil",
+    "dns": "dnspython",
+    "telegram": "python-telegram-bot",
+    "google": "google-genai",
+    "genai": "google-genai",
+    "serial": "pyserial",
+}
 
 FORBIDDEN_MODULES = frozenset(
     {
@@ -365,6 +383,43 @@ class PluginManager:
         except Exception:
             return True
 
+    @staticmethod
+    def resolve_pypi_package(module_name: str) -> str:
+        """Map a Python import name to its PyPI package name."""
+        return MODULE_TO_PYPI.get(module_name, module_name)
+
+    @classmethod
+    def install_packages(cls, module_or_package_names: list[str], timeout: int = 120) -> dict[str, Any]:
+        """Safely install missing PyPI packages into the active virtualenv (no shell=True)."""
+        resolved: list[str] = []
+        for raw in module_or_package_names:
+            pkg = cls.resolve_pypi_package(raw.strip())
+            if not pkg or not PACKAGE_NAME_RE.match(pkg):
+                return {"ok": False, "error": f"Invalid package name rejected: {raw!r}"}
+            if pkg not in resolved:
+                resolved.append(pkg)
+
+        if not resolved:
+            return {"ok": True, "installed": [], "output": "Nothing to install."}
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-input", "-q", *resolved],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"pip install failed to run: {type(exc).__name__}: {exc}"}
+
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            return {"ok": False, "error": f"pip install failed for {', '.join(resolved)}: {err[:500]}"}
+
+        importlib.invalidate_caches()
+        return {"ok": True, "installed": resolved, "output": (proc.stdout or "").strip()}
+
     # ------------------------------------------------------------------
     # Staging & Human-in-the-loop approval
     # ------------------------------------------------------------------
@@ -462,18 +517,36 @@ class PluginManager:
 
         try:
             loaded = self._load_single_plugin(plugin_name, target_py)
+            # Smoke-check that the plugin signature converts cleanly to a Gemini tool schema
+            from google.genai import types
+
+            if hasattr(types.FunctionDeclaration, "from_callable"):
+                # Validate parameter/docstring JSON schema compatibility without a live API call
+                sig = inspect.signature(loaded.func)
+                for p_name, param in sig.parameters.items():
+                    if param.kind == inspect.Parameter.VAR_POSITIONAL:
+                        raise TypeError(
+                            f"Parameter '*{p_name}' is not supported in Gemini tool schemas."
+                        )
+                    if param.kind == inspect.Parameter.VAR_KEYWORD:
+                        raise TypeError(
+                            f"Parameter '**{p_name}' is not supported in Gemini tool schemas."
+                        )
         except Exception as exc:
-            # Keep the draft staged so the user can install missing packages / fix it
+            # Keep the draft staged so the user can install missing packages / Theo can auto-fix
+            self._loaded.pop(plugin_name, None)
             shutil.move(str(target_py), str(staged_py))
             if meta_backup is not None:
                 meta_path.write_text(meta_backup, encoding="utf-8")
             hint = ""
             if isinstance(exc, ModuleNotFoundError) and exc.name:
-                hint = f" (install it with: pip install {exc.name}, then approve again)"
+                pypi_name = self.resolve_pypi_package(exc.name)
+                hint = f" (install it with: pip install {pypi_name}, then approve again)"
             return {
                 "ok": False,
                 "error": f"Failed to hot-load plugin '{plugin_name}': {exc}{hint}",
                 "kept_staged": True,
+                "missing_module": exc.name if isinstance(exc, ModuleNotFoundError) else None,
             }
 
         git_result = self._git_commit_file(target_py, f"Approve plugin: {plugin_name}")
@@ -496,6 +569,32 @@ class PluginManager:
             "missing_env_vars": validation.missing_env_vars or [],
             "git": git_result,
         }
+
+    def approve_plugin_with_deps(self, plugin_name: str) -> dict[str, Any]:
+        """Install any staged plugin's missing PyPI dependencies, then approve and hot-load it."""
+        name_err = self.validate_plugin_name(plugin_name)
+        if name_err:
+            return {"ok": False, "error": name_err}
+        _, meta_path = self._staged_paths(plugin_name)
+        missing_deps: list[str] = []
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                missing_deps = list(meta.get("missing_deps") or [])
+            except Exception:
+                missing_deps = []
+
+        installed: list[str] = []
+        if missing_deps:
+            inst = self.install_packages(missing_deps)
+            if not inst["ok"]:
+                return {"ok": False, "error": inst["error"], "kept_staged": True}
+            installed = list(inst.get("installed") or [])
+
+        res = self.approve_plugin(plugin_name)
+        if installed:
+            res["installed_packages"] = installed
+        return res
 
     def reject_plugin(self, plugin_name: str) -> dict[str, Any]:
         name_err = self.validate_plugin_name(plugin_name)

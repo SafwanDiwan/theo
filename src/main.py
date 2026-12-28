@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import json
 import logging
 import sys
 from typing import Any
@@ -410,14 +411,19 @@ class TheoApp:
         escaped_code = html.escape(code)
         full_html = "\n".join(header_lines) + f"\n\n<pre><code class=\"language-python\">{escaped_code}</code></pre>"
 
-        keyboard = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("✅ Approve", callback_data=f"plugin_approve:{name}"),
-                    InlineKeyboardButton("❌ Reject", callback_data=f"plugin_reject:{name}"),
-                ]
-            ]
-        )
+        buttons = [
+            InlineKeyboardButton("✅ Approve", callback_data=f"plugin_approve:{name}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"plugin_reject:{name}"),
+        ]
+        if missing_deps:
+            buttons.insert(
+                0,
+                InlineKeyboardButton(
+                    "📦 Install & Approve",
+                    callback_data=f"plugin_install_approve:{name}",
+                ),
+            )
+        keyboard = InlineKeyboardMarkup([buttons])
 
         if len(full_html) <= TELEGRAM_MAX_LEN:
             await update.message.reply_text(
@@ -450,28 +456,16 @@ class TheoApp:
         await query.answer()
         data = query.data or ""
 
-        if data.startswith("plugin_approve:"):
+        if data.startswith("plugin_install_approve:"):
+            plugin_name = data.split(":", 1)[1].strip()
+            await self._update_approval_message(query, f"Installing dependencies for '{plugin_name}'...")
+            res = await asyncio.to_thread(self.plugin_manager.approve_plugin_with_deps, plugin_name)
+            await self._handle_approval_result_telegram(query, plugin_name, res)
+
+        elif data.startswith("plugin_approve:"):
             plugin_name = data.split(":", 1)[1].strip()
             res = await asyncio.to_thread(self.plugin_manager.approve_plugin, plugin_name)
-            if res["ok"]:
-                status_text = (
-                    f"✅ Approved & hot-loaded plugin '{plugin_name}' "
-                    f"(function: {res['entry_function']}, git: {res['git']})."
-                )
-                extra: list[str] = []
-                if res.get("missing_deps"):
-                    extra.append(
-                        f"Install missing package(s): pip install {' '.join(res['missing_deps'])}"
-                    )
-                if res.get("missing_env_vars"):
-                    extra.append(
-                        f"Set env var(s) in .env: {', '.join(res['missing_env_vars'])}"
-                    )
-                if extra:
-                    status_text += "\n⚠️ " + "\n⚠️ ".join(extra)
-            else:
-                status_text = f"⚠️ Approval failed for '{plugin_name}': {res['error']}"
-            await self._update_approval_message(query, status_text)
+            await self._handle_approval_result_telegram(query, plugin_name, res)
 
         elif data.startswith("plugin_reject:"):
             plugin_name = data.split(":", 1)[1].strip()
@@ -481,6 +475,58 @@ class TheoApp:
             else:
                 status_text = f"⚠️ Could not reject '{plugin_name}' (already removed or not found)."
             await self._update_approval_message(query, status_text)
+
+    async def _handle_approval_result_telegram(
+        self,
+        query: Any,
+        plugin_name: str,
+        res: dict[str, Any],
+    ) -> None:
+        if res["ok"]:
+            pkg_note = (
+                f", installed: {', '.join(res['installed_packages'])}"
+                if res.get("installed_packages")
+                else ""
+            )
+            status_text = (
+                f"✅ Approved & hot-loaded plugin '{plugin_name}' "
+                f"(function: {res['entry_function']}{pkg_note}, git: {res['git']})."
+            )
+            extra: list[str] = []
+            if res.get("missing_deps"):
+                pkgs = " ".join(self.plugin_manager.resolve_pypi_package(m) for m in res["missing_deps"])
+                extra.append(f"Install missing package(s): pip install {pkgs}")
+            if res.get("missing_env_vars"):
+                extra.append(f"Set env var(s) in .env: {', '.join(res['missing_env_vars'])}")
+            if extra:
+                status_text += "\n⚠️ " + "\n⚠️ ".join(extra)
+            await self._update_approval_message(query, status_text)
+            return
+
+        await self._update_approval_message(
+            query,
+            f"⚠️ Approval failed for '{plugin_name}': {res['error']}\nAuto-debugging with Theo...",
+        )
+        if query.message is not None:
+            await self._auto_debug_telegram(query.message, plugin_name, res["error"])
+
+    async def _auto_debug_telegram(self, message: Any, plugin_name: str, error_text: str) -> None:
+        event_text = (
+            f"[SYSTEM ERROR] Approving/loading plugin '{plugin_name}' failed: {error_text}. "
+            "Diagnose the issue and either fix & re-stage the plugin via draft_plugin "
+            "(or use stdlib/requests instead of missing packages), or explain concisely what the user needs to do."
+        )
+        try:
+            async with self._turn_lock:
+                result = await self.brain.process_input(event_text, source="system_error")
+            for chunk in _chunk_text(result.reply):
+                await message.reply_text(chunk)
+            for approval in result.pending_approvals:
+                fake_update = type("_U", (), {"message": message})()
+                await self._send_plugin_approval_card(fake_update, approval)
+        except Exception as exc:
+            logger.exception("Auto-debug failed")
+            await message.reply_text(f"Auto-debug hit an error: {type(exc).__name__}: {exc}")
 
     @staticmethod
     async def _update_approval_message(query: Any, status_text: str) -> None:
@@ -563,30 +609,140 @@ class TheoApp:
                 is_auto = _is_automation_trigger(raw, self.settings.automation_triggers)
                 text = _strip_automation_prefix(raw) if is_auto else raw
                 print("  [thinking...]", flush=True)
-                result = await self.brain.process_input(
-                    text,
-                    source="cli",
-                    is_automation_event=is_auto,
-                    on_status=lambda msg: print(f"  [{msg}]", flush=True),
-                )
+                try:
+                    result = await self.brain.process_input(
+                        text,
+                        source="cli",
+                        is_automation_event=is_auto,
+                        on_status=lambda msg: print(f"  [{msg}]", flush=True),
+                    )
+                except Exception as exc:
+                    print(f"[ERROR] {type(exc).__name__}: {exc}")
+                    continue
+
                 print(f"theo> {result.reply}")
-                for approval in result.pending_approvals:
-                    name = approval["plugin_name"]
-                    print(f"\n[STAGED PLUGIN] {name}: {approval['summary']}")
-                    if approval.get("missing_deps"):
-                        print(f"[WARNING] Missing package(s): {', '.join(approval['missing_deps'])}")
-                    if approval.get("missing_env_vars"):
-                        print(f"[WARNING] Unset env var(s): {', '.join(approval['missing_env_vars'])}")
-                    print(approval["code"])
-                    choice = input(f"Approve '{name}'? [y/N]: ").strip().lower()
-                    if choice == "y":
-                        res = self.plugin_manager.approve_plugin(name)
-                        print(f"[PLUGIN] {res}")
-                    else:
-                        self.plugin_manager.reject_plugin(name)
-                        print(f"[PLUGIN] Rejected '{name}'.")
+                await self._handle_cli_approvals(result.pending_approvals, max_auto_debug=2)
         finally:
             await self.mcp_client.close()
+
+    async def _handle_cli_approvals(
+        self,
+        approvals: list[dict[str, Any]],
+        *,
+        max_auto_debug: int = 2,
+    ) -> None:
+        queue = list(approvals)
+        debug_attempts = 0
+        while queue:
+            approval = queue.pop(0)
+            name = approval["plugin_name"]
+            missing_deps = list(approval.get("missing_deps") or [])
+            missing_env = list(approval.get("missing_env_vars") or [])
+            print(f"\n[STAGED PLUGIN] {name}: {approval['summary']}")
+            if missing_deps:
+                pypi_names = [self.plugin_manager.resolve_pypi_package(m) for m in missing_deps]
+                print(
+                    f"[WARNING] Missing package(s): {', '.join(missing_deps)} "
+                    f"(PyPI: {', '.join(pypi_names)})"
+                )
+            if missing_env:
+                print(f"[WARNING] Unset env var(s): {', '.join(missing_env)}")
+            print(approval["code"])
+
+            prompt = (
+                f"Install missing package(s) and approve '{name}'? [y/N]: "
+                if missing_deps
+                else f"Approve '{name}'? [y/N]: "
+            )
+            choice = input(prompt).strip().lower()
+            if choice != "y":
+                self.plugin_manager.reject_plugin(name)
+                print(f"[PLUGIN] Rejected '{name}'.")
+                continue
+
+            if missing_deps:
+                print(f"  [installing {', '.join(self.plugin_manager.resolve_pypi_package(m) for m in missing_deps)}...]", flush=True)
+                res = await asyncio.to_thread(self.plugin_manager.approve_plugin_with_deps, name)
+            else:
+                res = await asyncio.to_thread(self.plugin_manager.approve_plugin, name)
+
+            print(f"[PLUGIN] {res}")
+            if res["ok"]:
+                continue
+
+            if debug_attempts >= max_auto_debug:
+                print("[AUTO-DEBUG] Max auto-debug attempts reached.")
+                continue
+
+            debug_attempts += 1
+            print(f"  [auto-debugging '{name}' (attempt {debug_attempts}/{max_auto_debug})...]", flush=True)
+            err_event = (
+                f"[SYSTEM ERROR] Approving/loading plugin '{name}' failed: {res['error']}. "
+                "Diagnose the issue and fix/re-stage the plugin via draft_plugin (or explain concisely "
+                "what the user needs to do)."
+            )
+            try:
+                fix_turn = await self.brain.process_input(
+                    err_event,
+                    source="system_error",
+                    on_status=lambda msg: print(f"  [{msg}]", flush=True),
+                )
+                print(f"theo> {fix_turn.reply}")
+                queue.extend(fix_turn.pending_approvals)
+            except Exception as exc:
+                print(f"[AUTO-DEBUG ERROR] {type(exc).__name__}: {exc}")
+
+    def run_doctor(self) -> int:
+        """Run local self-diagnostics covering environment, DB, git, plugins, and MCP."""
+        issues = 0
+        print("=== Theodore (Theo) Doctor ===")
+        print(f"• Python: {sys.version.split()[0]} ({sys.executable})")
+        print(f"• .env present: {'yes' if ENV_PATH.exists() else 'NO (run ./start.sh --setup)'}")
+        if not ENV_PATH.exists():
+            issues += 1
+        print(f"• GEMINI_API_KEY: {'set' if self.settings.gemini_api_key else 'MISSING'}")
+        if not self.settings.gemini_api_key:
+            issues += 1
+        print(f"• GEMINI_MODEL: {self.settings.gemini_model}")
+        print(f"• Git repo (.git): {'yes' if (self.settings.base_dir / '.git').exists() else 'NO'}")
+        print(
+            f"• SQLite: {self.settings.db_path} "
+            f"(journal={self.memory.get_journal_mode()}, fts5={'on' if self.memory.fts_enabled else 'off'}, "
+            f"facts={len(self.memory.get_facts())}, messages={self.memory.count_messages()}, "
+            f"summaries={self.memory.count_summaries()})"
+        )
+
+        # Validate MCP JSON syntax
+        if self.settings.mcp_config_path.exists():
+            try:
+                json.loads(self.settings.mcp_config_path.read_text(encoding="utf-8"))
+                print(f"• mcp_config.json: valid JSON")
+            except Exception as exc:
+                issues += 1
+                print(f"• mcp_config.json: INVALID ({exc})")
+        else:
+            print("• mcp_config.json: missing (optional)")
+
+        # Re-validate active plugins
+        loaded = self.plugin_manager.load_all_plugins()
+        active_files = [p for p in sorted(self.settings.plugins_dir.glob("*.py")) if not p.name.startswith("_")]
+        failed = [p.stem for p in active_files if p.stem not in loaded]
+        print(f"• Active plugins loaded: {len(loaded)}/{len(active_files)}")
+        if failed:
+            issues += len(failed)
+            print(f"  FAILED plugins: {', '.join(failed)}")
+
+        # Check staged plugins & missing deps
+        staged = self.plugin_manager.list_staged_plugins()
+        if staged:
+            print(f"• Staged plugins awaiting approval: {len(staged)}")
+            for s in staged:
+                deps = s.get("missing_deps") or []
+                env_vars = s.get("missing_env_vars") or []
+                print(f"  - {s.get('plugin_name')}: missing_deps={deps}, missing_env={env_vars}")
+
+        print("Status: OK" if issues == 0 else f"Status: {issues} issue(s) found")
+        return 0 if issues == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -602,11 +758,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Run the local Gemini Live real-time voice Web UI.",
     )
     parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run local diagnostics for environment, SQLite, plugins, and MCP config.",
+    )
+    parser.add_argument(
         "--setup",
         action="store_true",
         help="Run the interactive configuration wizard to create or update .env.",
     )
     args = parser.parse_args(argv)
+
+    if args.doctor:
+        return TheoApp(Settings()).run_doctor()
 
     mode = "cli" if (args.cli or args.voice) else "telegram"
 
