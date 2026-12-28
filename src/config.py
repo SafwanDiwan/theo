@@ -73,6 +73,35 @@ class Settings:
             default=("gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"),
         )
     )
+    gemini_transcribe_models: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_TRANSCRIBE_MODELS"),
+            default=(
+                "gemini-transcribe-1",
+                "gemini-3.5-transcribe",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+            ),
+        )
+    )
+    gemini_tts_models: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_TTS_MODELS"),
+            default=("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"),
+        )
+    )
+    gemini_live_models: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_LIVE_MODELS"),
+            default=(
+                "gemini-4-live",
+                "gemini-3.8-live",
+                "gemini-2.5-flash-native-audio-latest",
+            ),
+        )
+    )
+    voice_host: str = field(default_factory=lambda: os.getenv("THEO_VOICE_HOST", "127.0.0.1").strip())
+    voice_port: int = field(default_factory=lambda: _parse_int(os.getenv("THEO_VOICE_PORT")) or 8765)
 
     telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_allowed_user_id: int | None = field(

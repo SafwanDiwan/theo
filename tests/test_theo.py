@@ -616,6 +616,86 @@ if __name__ == "__main__":
             fallback_msg = asyncio.run(brain.ask_strong_model("Hard task"))
             self.assertIn("Proceed directly", fallback_msg)
 
+    def test_voice_transcribe_tts_and_live_ui(self) -> None:
+        from starlette.testclient import TestClient
+        from src.voice_live import _build_live_config, create_voice_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            settings = Settings(
+                base_dir=base,
+                db_path=base / "data" / "theo.db",
+                plugins_dir=base / "plugins",
+                plugins_staging_dir=base / "plugins_staging",
+                plugins_disabled_dir=base / "plugins_disabled",
+                mcp_config_path=base / "mcp_config.json",
+                gemini_api_key="dummy-key",
+                gemini_transcribe_models=("gemini-transcribe-1", "gemini-3.5-flash-lite"),
+                gemini_tts_models=("gemini-3.8-flash-lite-tts",),
+            )
+            settings.ensure_dirs()
+            mem = MemoryStore(settings.db_path)
+            pm = PluginManager(
+                base_dir=base,
+                plugins_dir=settings.plugins_dir,
+                staging_dir=settings.plugins_staging_dir,
+                disabled_dir=settings.plugins_disabled_dir,
+                memory=mem,
+            )
+            mcp = MCPClientManager(settings.mcp_config_path)
+
+            fake_beta = MagicMock(spec=genai.Client)
+            tr_calls: list[str] = []
+
+            async def fake_beta_generate(model, contents, config):
+                tr_calls.append(model)
+                if model == "gemini-transcribe-1":
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED")
+                if model == "gemini-3.5-flash-lite":
+                    return SimpleNamespace(text="Turn on the porch light.", candidates=[])
+                # TTS returns raw 16-bit PCM bytes -> should be wrapped in RIFF/WAV
+                inline = SimpleNamespace(data=b"\x00\x00" * 240, mime_type="audio/pcm;rate=24000")
+                cand = SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=inline)]))
+                return SimpleNamespace(candidates=[cand], text="")
+
+            fake_beta.aio.models.generate_content = fake_beta_generate
+            fake_client = MagicMock(spec=genai.Client)
+            fake_client.vertexai = False
+
+            brain = TheoBrain(
+                settings=settings,
+                memory=mem,
+                plugin_manager=pm,
+                mcp_client=mcp,
+                client=fake_client,
+            )
+            brain._beta_client = fake_beta
+
+            # 1. Transcribe fails over cleanly across models
+            transcript, used = asyncio.run(brain.transcribe_audio(b"fake-ogg-bytes", mime_type="audio/ogg"))
+            self.assertEqual(transcript, "Turn on the porch light.")
+            self.assertEqual(used, "gemini-3.5-flash-lite")
+            self.assertEqual(tr_calls, ["gemini-transcribe-1", "gemini-3.5-flash-lite"])
+
+            # 2. TTS wraps raw PCM bytes into a valid WAV container
+            wav_bytes, tts_model = asyncio.run(brain.synthesize_speech("Hello there."))
+            self.assertEqual(tts_model, "gemini-3.8-flash-lite-tts")
+            self.assertTrue(wav_bytes.startswith(b"RIFF"))
+            self.assertIn(b"WAVE", wav_bytes[:16])
+
+            # 3. Live config validates cleanly with Theo's unified tool declarations
+            decls, _ = brain._build_unified_tools()
+            live_cfg = _build_live_config(brain, decls)
+            self.assertIn(types.Modality.AUDIO, live_cfg.response_modalities)
+            self.assertEqual(len(live_cfg.tools[0].function_declarations), len(decls))
+
+            # 4. Voice Live web UI serves cleanly
+            app = create_voice_app(brain)
+            client = TestClient(app)
+            resp = client.get("/")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("Start Live Call", resp.text)
+
     def test_brain_auto_summarizes_and_injects_summaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

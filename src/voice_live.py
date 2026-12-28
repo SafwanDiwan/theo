@@ -1,0 +1,495 @@
+"""Real-time Gemini Live voice bridge for Theodore (Theo).
+
+Serves a lightweight, zero-build browser UI over Starlette + WebSockets so
+you can talk live to Theo from a Mac, Linux desktop, or phone (via Tailscale)
+with zero native audio dependencies (no PortAudio/PyAudio needed).
+
+Every Live call shares Theo's SQLite memory, rules, plugins, MCP tools,
+``web_search``, and ``ask_strong_model``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from google.genai import types
+from starlette.applications import Starlette
+from starlette.responses import HTMLResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from src.brain import TheoBrain
+
+logger = logging.getLogger("theo.voice_live")
+
+VOICE_UI_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Theodore (Theo) — Live Voice</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --panel: #171b22;
+      --border: #2a313d;
+      --text: #eef1f5;
+      --muted: #98a2b3;
+      --accent: #4f8cff;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    main {
+      width: 100%;
+      max-width: 720px;
+      padding: 28px 20px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 1.35rem; font-weight: 650; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+    }
+    .pill.live { color: #bbf7d0; border-color: #166534; background: #052e16; }
+    .controls {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 11px 18px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.stop { background: var(--danger); border-color: var(--danger); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .log {
+      flex: 1;
+      min-height: 320px;
+      max-height: 62vh;
+      overflow-y: auto;
+      padding: 14px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .entry { line-height: 1.45; font-size: 0.94rem; white-space: pre-wrap; }
+    .entry strong { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; margin-right: 6px; }
+    .entry.user strong { color: #93c5fd; }
+    .entry.model strong { color: #86efac; }
+    .entry.tool { color: var(--muted); font-size: 0.84rem; }
+    .entry.error { color: #fca5a5; }
+    .hint { color: var(--muted); font-size: 0.83rem; margin: 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Theodore (Theo) — Live Voice</h1>
+      <span id="status" class="pill">Offline</span>
+    </header>
+    <div class="controls">
+      <button id="toggleBtn" class="primary">Start Live Call</button>
+      <button id="muteBtn" disabled>Mute Mic</button>
+      <span id="modelBadge" class="pill"></span>
+    </div>
+    <div id="log" class="log"></div>
+    <p class="hint">Uses your browser microphone over a local WebSocket to Gemini Live. You can interrupt Theo mid-sentence.</p>
+  </main>
+  <script>
+    const statusEl = document.getElementById("status");
+    const toggleBtn = document.getElementById("toggleBtn");
+    const muteBtn = document.getElementById("muteBtn");
+    const modelBadge = document.getElementById("modelBadge");
+    const logEl = document.getElementById("log");
+
+    let ws = null;
+    let micCtx = null;
+    let playCtx = null;
+    let stream = null;
+    let processor = null;
+    let muted = false;
+    let nextPlayTime = 0;
+    let activeSources = [];
+    let currentLine = { role: null, node: null };
+
+    function setStatus(text, isLive = false) {
+      statusEl.textContent = text;
+      statusEl.className = isLive ? "pill live" : "pill";
+    }
+
+    function appendEntry(role, label, text, merge = false) {
+      if (merge && currentLine.role === role && currentLine.node) {
+        currentLine.node.lastChild.textContent += text;
+        logEl.scrollTop = logEl.scrollHeight;
+        return;
+      }
+      const div = document.createElement("div");
+      div.className = "entry " + role;
+      const strong = document.createElement("strong");
+      strong.textContent = label;
+      const span = document.createElement("span");
+      span.textContent = text;
+      div.appendChild(strong);
+      div.appendChild(span);
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
+      currentLine = merge ? { role, node: div } : { role: null, node: null };
+    }
+
+    function stopPlayback() {
+      for (const s of activeSources) {
+        try { s.stop(); } catch (_) {}
+      }
+      activeSources = [];
+      if (playCtx) nextPlayTime = playCtx.currentTime;
+    }
+
+    function schedulePcm24k(arrayBuffer) {
+      if (!playCtx) return;
+      const int16 = new Int16Array(arrayBuffer);
+      if (!int16.length) return;
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 32768;
+      }
+      const audioBuf = playCtx.createBuffer(1, float32.length, 24000);
+      audioBuf.copyToChannel(float32, 0);
+      const src = playCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(playCtx.destination);
+      const startAt = Math.max(playCtx.currentTime, nextPlayTime);
+      src.start(startAt);
+      nextPlayTime = startAt + audioBuf.duration;
+      activeSources.push(src);
+      src.onended = () => {
+        activeSources = activeSources.filter((x) => x !== src);
+      };
+    }
+
+    function floatTo16kPcm(float32, inRate) {
+      const outRate = 16000;
+      const ratio = inRate / outRate;
+      const outLen = Math.max(1, Math.floor(float32.length / ratio));
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const idx = Math.floor(i * ratio);
+        const s = Math.max(-1, Math.min(1, float32[idx] || 0));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return out.buffer;
+    }
+
+    async function startCall() {
+      toggleBtn.disabled = true;
+      setStatus("Connecting…");
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micCtx = new (window.AudioContext || window.webkitAudioContext)();
+        playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+        await micCtx.resume();
+        await playCtx.resume();
+        nextPlayTime = playCtx.currentTime;
+
+        const proto = location.protocol === "https:" ? "wss" : "ws";
+        ws = new WebSocket(`${proto}://${location.host}/ws`);
+        ws.binaryType = "arraybuffer";
+
+        ws.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            schedulePcm24k(ev.data);
+            return;
+          }
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch (_) { return; }
+          if (msg.type === "ready") {
+            modelBadge.textContent = msg.model;
+            setStatus("Live", true);
+            toggleBtn.textContent = "End Call";
+            toggleBtn.className = "stop";
+            toggleBtn.disabled = false;
+            muteBtn.disabled = false;
+          } else if (msg.type === "user_transcript") {
+            appendEntry("user", "You", msg.text, true);
+          } else if (msg.type === "model_transcript") {
+            appendEntry("model", "Theo", msg.text, true);
+          } else if (msg.type === "turn_complete") {
+            currentLine = { role: null, node: null };
+          } else if (msg.type === "interrupted") {
+            stopPlayback();
+            currentLine = { role: null, node: null };
+          } else if (msg.type === "tool") {
+            appendEntry("tool", "Tool", msg.text, false);
+          } else if (msg.type === "error") {
+            appendEntry("error", "Error", msg.text, false);
+          }
+        };
+
+        ws.onclose = () => endCall(false);
+        ws.onerror = () => appendEntry("error", "Error", "WebSocket connection error.", false);
+
+        const source = micCtx.createMediaStreamSource(stream);
+        processor = micCtx.createScriptProcessor(4096, 1, 1);
+        source.connect(processor);
+        processor.connect(micCtx.destination);
+        processor.onaudioprocess = (e) => {
+          if (muted || !ws || ws.readyState !== WebSocket.OPEN) return;
+          const pcm = floatTo16kPcm(e.inputBuffer.getChannelData(0), micCtx.sampleRate);
+          ws.send(pcm);
+        };
+      } catch (err) {
+        appendEntry("error", "Error", err.message || String(err), false);
+        endCall(false);
+      }
+    }
+
+    function endCall(closeWs = true) {
+      stopPlayback();
+      if (processor) { processor.disconnect(); processor = null; }
+      if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+      if (micCtx) { micCtx.close(); micCtx = null; }
+      if (playCtx) { playCtx.close(); playCtx = null; }
+      if (closeWs && ws) { const old = ws; ws = null; old.close(); } else { ws = null; }
+      muted = false;
+      muteBtn.textContent = "Mute Mic";
+      muteBtn.disabled = true;
+      toggleBtn.textContent = "Start Live Call";
+      toggleBtn.className = "primary";
+      toggleBtn.disabled = false;
+      setStatus("Offline", false);
+      currentLine = { role: null, node: null };
+    }
+
+    toggleBtn.addEventListener("click", () => (ws ? endCall(true) : startCall()));
+    muteBtn.addEventListener("click", () => {
+      muted = !muted;
+      muteBtn.textContent = muted ? "Unmute Mic" : "Mute Mic";
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def _build_live_config(brain: TheoBrain, declarations: list[types.FunctionDeclaration]) -> types.LiveConnectConfig:
+    return types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        system_instruction=brain.build_system_instruction(),
+        tools=[types.Tool(function_declarations=declarations)] if declarations else None,
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
+            )
+        ),
+    )
+
+
+async def _handle_live_websocket(ws: WebSocket, brain: TheoBrain) -> None:
+    await ws.accept()
+    live_models = list(brain.settings.gemini_live_models)
+    if not live_models:
+        await ws.send_json({"type": "error", "text": "No GEMINI_LIVE_MODELS configured."})
+        await ws.close()
+        return
+
+    declarations, core_dispatch = brain._build_unified_tools()
+    config = _build_live_config(brain, declarations)
+
+    last_err: Exception | None = None
+    for model_name in live_models:
+        try:
+            async with brain.beta_client.aio.live.connect(model=model_name, config=config) as session:
+                logger.info("Gemini Live connected using model '%s'", model_name)
+                await ws.send_json({"type": "ready", "model": model_name})
+                await _relay_session(ws, session, brain, core_dispatch)
+                return
+        except WebSocketDisconnect:
+            return
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Gemini Live model '%s' failed (%s); trying next...", model_name, exc)
+
+    await ws.send_json(
+        {
+            "type": "error",
+            "text": f"All Gemini Live models failed: {type(last_err).__name__}: {last_err}",
+        }
+    )
+    await ws.close()
+
+
+async def _relay_session(
+    ws: WebSocket,
+    session: Any,
+    brain: TheoBrain,
+    core_dispatch: dict[str, Any],
+) -> None:
+    user_buf: list[str] = []
+    model_buf: list[str] = []
+
+    def _flush_transcripts() -> None:
+        user_text = "".join(user_buf).strip()
+        model_text = "".join(model_buf).strip()
+        if user_text:
+            brain.memory.add_message(role="user", content=user_text, source="live_voice")
+            user_buf.clear()
+        if model_text:
+            brain.memory.add_message(role="model", content=model_text, source="live_voice")
+            model_buf.clear()
+
+    async def browser_to_gemini() -> None:
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                raw_bytes = msg.get("bytes")
+                if raw_bytes:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=raw_bytes, mime_type="audio/pcm;rate=16000")
+                    )
+                    continue
+                raw_text = msg.get("text")
+                if raw_text:
+                    try:
+                        payload = json.loads(raw_text)
+                        if payload.get("type") == "text" and payload.get("text"):
+                            await session.send_realtime_input(text=str(payload["text"]))
+                    except json.JSONDecodeError:
+                        await session.send_realtime_input(text=raw_text)
+        except WebSocketDisconnect:
+            pass
+
+    async def gemini_to_browser() -> None:
+        async for message in session.receive():
+            server_content = getattr(message, "server_content", None)
+            if server_content is not None:
+                if getattr(server_content, "interrupted", False):
+                    _flush_transcripts()
+                    await ws.send_json({"type": "interrupted"})
+
+                in_tr = getattr(server_content, "input_transcription", None)
+                if in_tr and getattr(in_tr, "text", None):
+                    user_buf.append(str(in_tr.text))
+                    await ws.send_json({"type": "user_transcript", "text": str(in_tr.text)})
+
+                out_tr = getattr(server_content, "output_transcription", None)
+                if out_tr and getattr(out_tr, "text", None):
+                    model_buf.append(str(out_tr.text))
+                    await ws.send_json({"type": "model_transcript", "text": str(out_tr.text)})
+
+                model_turn = getattr(server_content, "model_turn", None)
+                if model_turn and getattr(model_turn, "parts", None):
+                    for part in model_turn.parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            await ws.send_bytes(bytes(inline.data))
+
+                if getattr(server_content, "turn_complete", False):
+                    _flush_transcripts()
+                    await ws.send_json({"type": "turn_complete"})
+
+            tool_call = getattr(message, "tool_call", None)
+            if tool_call and getattr(tool_call, "function_calls", None):
+                responses: list[types.FunctionResponse] = []
+                for fc in tool_call.function_calls:
+                    fn_name = fc.name or ""
+                    fn_args = dict(fc.args) if fc.args else {}
+                    await ws.send_json({"type": "tool", "text": f"{fn_name}({fn_args})"})
+                    result = await brain._dispatch_tool(fn_name, fn_args, core_dispatch)
+                    responses.append(
+                        types.FunctionResponse(
+                            id=getattr(fc, "id", None),
+                            name=fn_name,
+                            response=result,
+                        )
+                    )
+                await session.send_tool_response(function_responses=responses)
+
+    try:
+        tasks = [
+            asyncio.create_task(browser_to_gemini()),
+            asyncio.create_task(gemini_to_browser()),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        for task in done:
+            # Propagate unexpected errors unless it's a normal disconnect
+            exc = task.exception()
+            if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                raise exc
+    finally:
+        _flush_transcripts()
+
+
+def create_voice_app(brain: TheoBrain) -> Starlette:
+    """Create the Starlette app serving the Gemini Live browser voice UI."""
+
+    async def index(_request: Any) -> HTMLResponse:
+        return HTMLResponse(VOICE_UI_HTML)
+
+    async def ws_endpoint(ws: WebSocket) -> None:
+        await _handle_live_websocket(ws, brain)
+
+    return Starlette(
+        routes=[
+            Route("/", index),
+            WebSocketRoute("/ws", ws_endpoint),
+        ]
+    )
+
+
+async def run_voice_server(brain: TheoBrain, host: str = "127.0.0.1", port: int = 8765) -> None:
+    """Run the local Gemini Live voice UI with uvicorn."""
+    import uvicorn
+
+    if host == "0.0.0.0":
+        logger.warning(
+            "Voice server is bound to 0.0.0.0 (network-accessible). "
+            "Prefer Tailscale or 127.0.0.1 since the browser UI has no built-in login."
+        )
+    app = create_voice_app(brain)
+    config = uvicorn.Config(app, host=host, port=port, log_level="info")
+    server = uvicorn.Server(config)
+    logger.info("Theo Live Voice UI running at http://%s:%d", host, port)
+    await server.serve()

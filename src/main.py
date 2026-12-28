@@ -93,6 +93,7 @@ class TheoApp:
             core_tools=self.core_tools,
         )
         self._turn_lock = asyncio.Lock()
+        self._voice_reply_enabled = False
 
     def _is_authorized(self, update: Update) -> bool:
         allowed = self.settings.telegram_allowed_user_id
@@ -132,6 +133,7 @@ class TheoApp:
             "/rules — list active behavioral rules\n"
             "/facts — list saved long-term facts\n"
             "/suggestions — list capability-gap suggestions\n"
+            "/voice_reply [on|off] — toggle spoken replies on Telegram\n"
             "/status — show runtime status"
         )
 
@@ -236,6 +238,22 @@ class TheoApp:
             lines.append(f"• #{r['id']}: {r['rule_text']}{expiry}")
         await update.message.reply_text("\n".join(lines))
 
+    async def cmd_voice_reply(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        arg = context.args[0].strip().lower() if context.args else ""
+        if arg in ("on", "true", "1"):
+            self._voice_reply_enabled = True
+        elif arg in ("off", "false", "0"):
+            self._voice_reply_enabled = False
+        elif not arg:
+            self._voice_reply_enabled = not self._voice_reply_enabled
+        else:
+            await update.message.reply_text("Usage: /voice_reply [on|off]")
+            return
+        state = "ON (uses Gemini TTS quota)" if self._voice_reply_enabled else "OFF (text only)"
+        await update.message.reply_text(f"Spoken voice replies: {state}")
+
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or update.message is None:
             return
@@ -290,6 +308,66 @@ class TheoApp:
 
         for approval in result.pending_approvals:
             await self._send_plugin_approval_card(update, approval)
+
+        if self._voice_reply_enabled:
+            await self._maybe_send_voice_reply(update, result.reply)
+
+    async def _maybe_send_voice_reply(self, update: Update, text: str) -> None:
+        if update.message is None or not text.strip():
+            return
+        try:
+            audio_bytes, _ = await self.brain.synthesize_speech(text[:1000])
+            await update.message.reply_audio(audio=audio_bytes, title="Theo")
+        except Exception as exc:
+            logger.warning("Failed to synthesize Telegram voice reply: %s", exc)
+
+    async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        media = update.message.voice or update.message.audio
+        if media is None:
+            return
+
+        mime = getattr(media, "mime_type", None) or "audio/ogg"
+        try:
+            tg_file = await context.bot.get_file(media.file_id)
+            raw_bytes = bytes(await tg_file.download_as_bytearray())
+            transcript, used_model = await self.brain.transcribe_audio(raw_bytes, mime_type=mime)
+        except Exception as exc:
+            logger.exception("Voice note transcription failed")
+            await update.message.reply_text(
+                f"Couldn't transcribe that voice note: {type(exc).__name__}: {exc}"
+            )
+            return
+
+        if not transcript:
+            await update.message.reply_text("I couldn't make out any speech in that voice note.")
+            return
+
+        await update.message.reply_text(f"🎤 {transcript}")
+        is_auto = _is_automation_trigger(transcript, self.settings.automation_triggers)
+        processed_text = _strip_automation_prefix(transcript) if is_auto else transcript
+
+        async with self._turn_lock:
+            try:
+                result = await self.brain.process_input(
+                    processed_text,
+                    source="telegram_voice",
+                    is_automation_event=is_auto,
+                )
+            except Exception as exc:
+                logger.exception("Error processing transcribed voice note")
+                await update.message.reply_text(
+                    f"Hit an error while thinking: {type(exc).__name__}: {exc}"
+                )
+                return
+
+        for chunk in _chunk_text(result.reply):
+            await update.message.reply_text(chunk)
+        for approval in result.pending_approvals:
+            await self._send_plugin_approval_card(update, approval)
+        if self._voice_reply_enabled:
+            await self._maybe_send_voice_reply(update, result.reply)
 
     async def _send_plugin_approval_card(self, update: Update, approval: dict[str, Any]) -> None:
         if update.message is None:
@@ -427,12 +505,30 @@ class TheoApp:
         application.add_handler(CommandHandler("rules", self.cmd_rules))
         application.add_handler(CommandHandler("facts", self.cmd_facts))
         application.add_handler(CommandHandler("suggestions", self.cmd_suggestions))
+        application.add_handler(CommandHandler("voice_reply", self.cmd_voice_reply))
         application.add_handler(CommandHandler("status", self.cmd_status))
         application.add_handler(CallbackQueryHandler(self.handle_callback))
+        application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, self.handle_voice))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
 
         logger.info("Starting Theodore (Theo) Telegram polling...")
         application.run_polling(drop_pending_updates=True)
+
+    async def run_voice(self) -> None:
+        if not self.settings.gemini_api_key:
+            raise SystemExit("GEMINI_API_KEY is missing in .env.")
+        from src.voice_live import run_voice_server
+
+        self.plugin_manager.load_all_plugins()
+        await self.mcp_client.connect_all()
+        try:
+            await run_voice_server(
+                self.brain,
+                host=self.settings.voice_host,
+                port=self.settings.voice_port,
+            )
+        finally:
+            await self.mcp_client.close()
 
     async def run_cli(self) -> None:
         if not self.settings.gemini_api_key:
@@ -482,13 +578,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Run in local interactive CLI mode instead of Telegram polling.",
     )
     parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Run the local Gemini Live real-time voice Web UI.",
+    )
+    parser.add_argument(
         "--setup",
         action="store_true",
         help="Run the interactive configuration wizard to create or update .env.",
     )
     args = parser.parse_args(argv)
 
-    mode = "cli" if args.cli else "telegram"
+    mode = "cli" if (args.cli or args.voice) else "telegram"
 
     if args.setup:
         run_setup_wizard(ENV_PATH, base_dir=BASE_DIR, mode=mode, full=True)
@@ -504,7 +605,9 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = Settings()
     app = TheoApp(settings)
-    if args.cli:
+    if args.voice:
+        asyncio.run(app.run_voice())
+    elif args.cli:
         asyncio.run(app.run_cli())
     else:
         app.run_telegram()

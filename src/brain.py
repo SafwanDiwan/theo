@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import io
 import logging
+import wave
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
@@ -47,6 +49,7 @@ class TheoBrain:
         self.mcp_client = mcp_client
         self.core_tools = core_tools or CoreTools(settings, memory, plugin_manager)
         self._client = client
+        self._beta_client: genai.Client | None = None
 
     @property
     def client(self) -> genai.Client:
@@ -55,6 +58,20 @@ class TheoBrain:
                 raise RuntimeError("GEMINI_API_KEY is not set. Add it to .env before running Theo.")
             self._client = genai.Client(api_key=self.settings.gemini_api_key)
         return self._client
+
+    @property
+    def beta_client(self) -> genai.Client:
+        """Gemini v1beta client used for Live API, transcribe, and TTS models."""
+        if self._beta_client is None:
+            if self._client is not None and not self.settings.gemini_api_key:
+                return self._client
+            if not self.settings.gemini_api_key:
+                raise RuntimeError("GEMINI_API_KEY is not set. Add it to .env before running Theo.")
+            self._beta_client = genai.Client(
+                api_key=self.settings.gemini_api_key,
+                http_options={"api_version": "v1beta"},
+            )
+        return self._beta_client
 
     def _current_timestamp_label(self) -> str:
         if self.settings.timezone:
@@ -201,14 +218,16 @@ class TheoBrain:
         models: list[str],
         contents: Any,
         config: types.GenerateContentConfig,
+        api_client: genai.Client | None = None,
         max_attempts_per_model: int = 2,
         base_delay: float = 1.0,
     ) -> tuple[Any, str]:
+        target_client = api_client or self.client
         last_exc: Exception | None = None
         for idx, model_name in enumerate(models):
             for attempt in range(1, max_attempts_per_model + 1):
                 try:
-                    response = await self.client.aio.models.generate_content(
+                    response = await target_client.aio.models.generate_content(
                         model=model_name,
                         contents=contents,
                         config=config,
@@ -258,6 +277,78 @@ class TheoBrain:
                     raise
         assert last_exc is not None
         raise last_exc
+
+    async def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+    ) -> tuple[str, str]:
+        """Transcribe voice-note audio bytes with automatic failover across models."""
+        if not audio_bytes:
+            raise ValueError("Audio payload is empty.")
+        models = list(self.settings.gemini_transcribe_models) or self._primary_model_chain()
+        response, used_model = await self._generate_with_models(
+            models=models,
+            contents=[
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                "Transcribe the speech verbatim. Return only the spoken text with no extra commentary.",
+            ],
+            config=types.GenerateContentConfig(temperature=0.0),
+            api_client=self.beta_client,
+            max_attempts_per_model=1,
+        )
+        return (response.text or "").strip(), used_model
+
+    async def synthesize_speech(
+        self,
+        text: str,
+        voice_name: str = "Puck",
+    ) -> tuple[bytes, str]:
+        """Synthesize spoken WAV bytes for a short reply using Gemini TTS models."""
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Cannot synthesize empty text.")
+        models = list(self.settings.gemini_tts_models)
+        if not models:
+            raise RuntimeError("No TTS models configured (GEMINI_TTS_MODELS).")
+        config = types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                )
+            ),
+        )
+        response, used_model = await self._generate_with_models(
+            models=models,
+            contents=cleaned,
+            config=config,
+            api_client=self.beta_client,
+            max_attempts_per_model=1,
+        )
+        candidates = getattr(response, "candidates", None) or []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    raw_audio = bytes(inline.data)
+                    mime = (getattr(inline, "mime_type", "") or "").lower()
+                    if "wav" in mime or "ogg" in mime or "mp3" in mime:
+                        return raw_audio, used_model
+                    return self._pcm_to_wav(raw_audio, sample_rate=24000), used_model
+        raise RuntimeError(f"TTS model '{used_model}' returned no audio data.")
+
+    @staticmethod
+    def _pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)  # 16-bit signed PCM
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_bytes)
+        return buf.getvalue()
 
     async def web_search(self, query: str) -> str:
         """Search the web using Google Search grounding via the Gemini API.

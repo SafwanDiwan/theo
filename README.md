@@ -46,6 +46,7 @@ On first run, `./start.sh` creates `.venv`, installs dependencies, and launches 
 Useful flags:
 ```bash
 ./start.sh --cli      # Run locally in terminal mode (only prompts for Gemini API key)
+./start.sh --voice    # Run Gemini Live real-time voice UI at http://127.0.0.1:8765
 ./start.sh --setup    # Re-run the setup wizard anytime to update settings
 ```
 
@@ -111,7 +112,12 @@ journalctl -u theo -f
 - `/rules` — Show active plain-English behavioral rules.
 - `/facts` — Show saved long-term facts.
 - `/suggestions` — Show capability-gap suggestion history (`suggested` / `declined` / `installed`).
+- `/voice_reply [on|off]` — toggle spoken audio replies on Telegram (uses Gemini TTS quota; off by default).
 - `/status` — Show model, DB journal mode, memory counts, and MCP status.
+
+**Voice support:**
+- **Telegram voice notes** work automatically — send any voice memo and Theo transcribes it via `GEMINI_TRANSCRIBE_MODELS` (`gemini-transcribe-1` → `gemini-3.5-transcribe` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`), echoes what it heard, and replies normally. Toggle `/voice_reply on` for spoken replies back.
+- **Gemini Live real-time voice** (`./start.sh --voice`) opens a local browser call UI at `http://127.0.0.1:8765` backed by `GEMINI_LIVE_MODELS` (`gemini-4-live` → `gemini-3.8-live` → `gemini-2.5-flash-native-audio-latest`) with barge-in interruption, live transcripts saved to SQLite memory, and full access to Theo's tools. Set `THEO_VOICE_HOST` to your Tailscale IP to use it from your phone.
 
 **Automation events (optional):**
 Any shortcut or webhook (e.g., iOS Shortcuts) can send `[AUTOMATION] <event>` to your Telegram bot — or just normal natural language. Theo routes it through Gemini with your active rules so nothing is hardcoded.
