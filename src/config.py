@@ -38,7 +38,7 @@ def _parse_int(raw: str | None) -> int | None:
 
 def _parse_triggers(raw: str | None) -> tuple[str, ...]:
     if not raw or not raw.strip():
-        return ("Arrived Home", "Left Home")
+        return ()
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
@@ -59,13 +59,6 @@ class Settings:
     telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_allowed_user_id: int | None = field(
         default_factory=lambda: _parse_int(os.getenv("TELEGRAM_ALLOWED_USER_ID"))
-    )
-
-    light_backend: str = field(default_factory=lambda: os.getenv("LIGHT_BACKEND", "mock").strip().lower())
-    home_assistant_url: str = field(default_factory=lambda: os.getenv("HOME_ASSISTANT_URL", "").strip().rstrip("/"))
-    home_assistant_token: str = field(default_factory=lambda: os.getenv("HOME_ASSISTANT_TOKEN", "").strip())
-    home_assistant_light_entity: str = field(
-        default_factory=lambda: os.getenv("HOME_ASSISTANT_LIGHT_ENTITY", "light.all_lights").strip()
     )
 
     timezone: str = field(default_factory=lambda: os.getenv("THEO_TIMEZONE", "").strip())

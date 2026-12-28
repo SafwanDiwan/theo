@@ -41,7 +41,7 @@ Clone or copy this folder anywhere and run:
 ```
 *(On Windows PowerShell, use `.\start.ps1`.)*
 
-On first run, `./start.sh` creates `.venv`, installs dependencies, and launches an **interactive setup wizard** that asks for your Gemini API key, Telegram bot token, Telegram user ID, smart-light backend, and optional timezone/automation triggers—saving everything securely to `.env` (`0600`). Secrets are hidden while typing.
+On first run, `./start.sh` creates `.venv`, installs dependencies, and launches a minimal **interactive setup wizard** that asks only for your Gemini API key, model, Telegram bot token, Telegram user ID, and optional timezone — saving everything securely to `.env` (`0600`). Secrets are hidden while typing. Integrations (smart lights, weather, APIs, MCP servers) are added on demand via plugins or `mcp_config.json`.
 
 Useful flags:
 ```bash
@@ -101,7 +101,7 @@ journalctl -u theo -f
 
 ---
 
-## Telegram Commands & Apple Shortcuts Triggers
+## Telegram Commands & Automation Events
 
 - `/start` — Greeting and command summary.
 - `/plugins` — List active and staged plugins.
@@ -111,7 +111,7 @@ journalctl -u theo -f
 - `/rules` — Show active plain-English behavioral rules.
 - `/facts` — Show saved long-term facts.
 - `/suggestions` — Show capability-gap suggestion history (`suggested` / `declined` / `installed`).
-- `/status` — Show model, DB journal mode, light backend, counts, and MCP status.
+- `/status` — Show model, DB journal mode, memory counts, and MCP status.
 
-**Apple Shortcuts GPS Trigger:**
-In iOS Shortcuts, create a Personal Automation on **Arrive** / **Leave** that sends a Telegram message to your bot containing `Arrived Home` or `Left Home` (or anything prefixed with `[AUTOMATION]`). Theo routes these through Gemini as `[AUTOMATION EVENT]` so active rules like *Guest Mode* always override automatic smart-home actions.
+**Automation events (optional):**
+Any shortcut or webhook (e.g., iOS Shortcuts) can send `[AUTOMATION] <event>` to your Telegram bot — or just normal natural language. Theo routes it through Gemini with your active rules so nothing is hardcoded.

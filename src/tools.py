@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-import httpx
-
 from src.config import Settings
 from src.memory import MemoryStore
 from src.plugin_manager import PluginManager
@@ -42,7 +40,6 @@ class CoreTools:
             self.save_rule,
             self.list_rules,
             self.delete_rule,
-            self.control_lights,
             self.record_tool_suggestion,
             self.draft_plugin,
         ]
@@ -132,58 +129,6 @@ class CoreTools:
             return f"No active rule matched '{rule_id_or_keyword}'."
         desc = "; ".join(f"#{r['id']} ({r['rule_text']})" for r in removed)
         return f"Deleted {len(removed)} rule(s): {desc}"
-
-    # ------------------------------------------------------------------
-    # Smart-home lights adapter
-    # ------------------------------------------------------------------
-    def control_lights(self, action: str, room: str = "all") -> str:
-        """Turn smart lights on or off using the configured backend adapter.
-
-        Args:
-            action: Either 'on' or 'off'.
-            room: Target room name (default: 'all').
-        """
-        norm_action = action.strip().lower()
-        if norm_action not in ("on", "off"):
-            return f"Invalid light action '{action}'. Use 'on' or 'off'."
-        norm_room = room.strip() or "all"
-        backend = self.settings.light_backend
-
-        if backend == "mock":
-            logger.info("[MOCK LIGHTS] action=%s room=%s", norm_action, norm_room)
-            return f"[mock] Turned lights {norm_action} in '{norm_room}'."
-
-        if backend == "home_assistant":
-            url = self.settings.home_assistant_url
-            token = self.settings.home_assistant_token
-            entity = self.settings.home_assistant_light_entity
-            if not url or not token:
-                return (
-                    "Home Assistant light backend is selected, but HOME_ASSISTANT_URL "
-                    "or HOME_ASSISTANT_TOKEN is missing in .env."
-                )
-            service = "turn_on" if norm_action == "on" else "turn_off"
-            endpoint = f"{url}/api/services/light/{service}"
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            }
-            payload = {"entity_id": entity if norm_room.lower() == "all" else f"light.{norm_room.lower().replace(' ', '_')}"}
-            try:
-                resp = httpx.post(endpoint, headers=headers, json=payload, timeout=10.0)
-                resp.raise_for_status()
-                return f"Turned lights {norm_action} in '{norm_room}' via Home Assistant ({payload['entity_id']})."
-            except Exception as exc:
-                logger.exception("Home Assistant light control failed")
-                return f"Home Assistant light control error: {type(exc).__name__}: {exc}"
-
-        if backend in ("kasa", "hue"):
-            return (
-                f"LIGHT_BACKEND='{backend}' adapter stub is configured. "
-                f"Connect it via Home Assistant MCP or implement the '{backend}' client in src/tools.py."
-            )
-
-        return f"Unknown LIGHT_BACKEND '{backend}'. Expected mock, home_assistant, kasa, or hue."
 
     # ------------------------------------------------------------------
     # Capability-gap advisor & plugin drafting

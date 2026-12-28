@@ -21,11 +21,6 @@ from zoneinfo import ZoneInfo
 from dotenv import dotenv_values, load_dotenv
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_LIGHT_BACKEND = "mock"
-DEFAULT_HA_URL = "http://localhost:8123"
-DEFAULT_HA_ENTITY = "light.all_lights"
-DEFAULT_AUTOMATION_TRIGGERS = "Arrived Home,Left Home"
-VALID_LIGHT_BACKENDS = ("mock", "home_assistant", "kasa", "hue")
 
 
 def mask_secret(value: str) -> str:
@@ -71,12 +66,7 @@ def _collect_effective_env(env_path: Path) -> dict[str, str]:
         "GEMINI_MODEL",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_ALLOWED_USER_ID",
-        "LIGHT_BACKEND",
-        "HOME_ASSISTANT_URL",
-        "HOME_ASSISTANT_TOKEN",
-        "HOME_ASSISTANT_LIGHT_ENTITY",
         "THEO_TIMEZONE",
-        "THEO_AUTOMATION_TRIGGERS",
     ):
         if key in os.environ and os.environ[key].strip():
             merged[key] = os.environ[key].strip()
@@ -131,13 +121,6 @@ def _validate_int(value: str) -> str | None:
         return "Must be a numeric ID (digits only, e.g., 123456789)."
 
 
-def _validate_light_backend(value: str) -> str | None:
-    norm = value.strip().lower()
-    if norm not in VALID_LIGHT_BACKENDS:
-        return f"Choose one of: {', '.join(VALID_LIGHT_BACKENDS)}."
-    return None
-
-
 def _validate_timezone(value: str) -> str | None:
     try:
         ZoneInfo(value)
@@ -170,46 +153,24 @@ def format_env_file(values: dict[str, str]) -> str:
         "# Telegram Bot",
         f"TELEGRAM_BOT_TOKEN={_fmt(values.get('TELEGRAM_BOT_TOKEN', ''))}",
         f"TELEGRAM_ALLOWED_USER_ID={_fmt(values.get('TELEGRAM_ALLOWED_USER_ID', ''))}",
-        "",
-        "# Smart-home lights adapter: mock | home_assistant | kasa | hue",
-        f"LIGHT_BACKEND={_fmt(values.get('LIGHT_BACKEND', DEFAULT_LIGHT_BACKEND))}",
     ]
 
-    if values.get("LIGHT_BACKEND", DEFAULT_LIGHT_BACKEND) == "home_assistant" or values.get(
-        "HOME_ASSISTANT_URL"
-    ):
+    if values.get("THEO_TIMEZONE"):
         lines.extend(
             [
-                f"HOME_ASSISTANT_URL={_fmt(values.get('HOME_ASSISTANT_URL', ''))}",
-                f"HOME_ASSISTANT_TOKEN={_fmt(values.get('HOME_ASSISTANT_TOKEN', ''))}",
-                f"HOME_ASSISTANT_LIGHT_ENTITY={_fmt(values.get('HOME_ASSISTANT_LIGHT_ENTITY', DEFAULT_HA_ENTITY))}",
+                "",
+                "# Optional settings",
+                f"THEO_TIMEZONE={_fmt(values['THEO_TIMEZONE'])}",
             ]
         )
 
-    lines.extend(
-        [
-            "",
-            "# Optional settings",
-        ]
-    )
-    if values.get("THEO_TIMEZONE"):
-        lines.append(f"THEO_TIMEZONE={_fmt(values['THEO_TIMEZONE'])}")
-    lines.append(
-        f"THEO_AUTOMATION_TRIGGERS={_fmt(values.get('THEO_AUTOMATION_TRIGGERS', DEFAULT_AUTOMATION_TRIGGERS))}"
-    )
-
-    # Preserve any extra custom keys the user manually added
+    # Preserve any extra custom keys the user (or plugins) added
     known = {
         "GEMINI_API_KEY",
         "GEMINI_MODEL",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_ALLOWED_USER_ID",
-        "LIGHT_BACKEND",
-        "HOME_ASSISTANT_URL",
-        "HOME_ASSISTANT_TOKEN",
-        "HOME_ASSISTANT_LIGHT_ENTITY",
         "THEO_TIMEZONE",
-        "THEO_AUTOMATION_TRIGGERS",
     }
     extras = {k: v for k, v in values.items() if k not in known}
     if extras:
@@ -409,45 +370,6 @@ def run_setup_wizard(
         )
 
     if full:
-        backend = _prompt_value(
-            "Smart-light backend (mock/home_assistant/kasa/hue)",
-            default=values.get("LIGHT_BACKEND", DEFAULT_LIGHT_BACKEND),
-            required=True,
-            help_text="Use 'mock' to test safely without smart lights configured yet.",
-            validator=_validate_light_backend,
-            input_fn=input_fn,
-            secret_fn=secret_fn,
-            output_fn=output_fn,
-        ).lower()
-        values["LIGHT_BACKEND"] = backend
-
-        if backend == "home_assistant":
-            values["HOME_ASSISTANT_URL"] = _prompt_value(
-                "Home Assistant URL",
-                default=values.get("HOME_ASSISTANT_URL", DEFAULT_HA_URL),
-                required=True,
-                input_fn=input_fn,
-                secret_fn=secret_fn,
-                output_fn=output_fn,
-            ).rstrip("/")
-            values["HOME_ASSISTANT_TOKEN"] = _prompt_value(
-                "Home Assistant long-lived access token",
-                default=values.get("HOME_ASSISTANT_TOKEN", ""),
-                secret=True,
-                required=True,
-                input_fn=input_fn,
-                secret_fn=secret_fn,
-                output_fn=output_fn,
-            )
-            values["HOME_ASSISTANT_LIGHT_ENTITY"] = _prompt_value(
-                "Home Assistant default light entity",
-                default=values.get("HOME_ASSISTANT_LIGHT_ENTITY", DEFAULT_HA_ENTITY),
-                required=True,
-                input_fn=input_fn,
-                secret_fn=secret_fn,
-                output_fn=output_fn,
-            )
-
         tz = _prompt_value(
             "Timezone (optional, blank for system local)",
             default=values.get("THEO_TIMEZONE", ""),
@@ -462,15 +384,6 @@ def run_setup_wizard(
             values["THEO_TIMEZONE"] = tz
         else:
             values.pop("THEO_TIMEZONE", None)
-
-        values["THEO_AUTOMATION_TRIGGERS"] = _prompt_value(
-            "Apple Shortcuts automation triggers (comma-separated)",
-            default=values.get("THEO_AUTOMATION_TRIGGERS", DEFAULT_AUTOMATION_TRIGGERS),
-            required=False,
-            input_fn=input_fn,
-            secret_fn=secret_fn,
-            output_fn=output_fn,
-        ) or DEFAULT_AUTOMATION_TRIGGERS
 
     write_env_secure(env_path, values)
     load_dotenv(env_path, override=True)

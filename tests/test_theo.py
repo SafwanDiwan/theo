@@ -394,7 +394,6 @@ if __name__ == "__main__":
                 plugins_disabled_dir=base / "plugins_disabled",
                 mcp_config_path=base / "mcp_config.json",
                 gemini_api_key="dummy-key",
-                light_backend="mock",
             )
             settings.ensure_dirs()
             mem = MemoryStore(settings.db_path)
@@ -415,14 +414,17 @@ if __name__ == "__main__":
             mcp = MCPClientManager(settings.mcp_config_path)
             tools = CoreTools(settings, mem, pm)
 
-            # Build a fake Gemini client whose async generate_content first calls control_lights,
+            # Build a fake Gemini client whose async generate_content first calls save_rule,
             # then returns a final reply.
             call_count = {"n": 0}
 
             async def fake_generate_content(model, contents, config):
                 call_count["n"] += 1
                 if call_count["n"] == 1:
-                    fc = types.FunctionCall(name="control_lights", args={"action": "on", "room": "living"})
+                    fc = types.FunctionCall(
+                        name="save_rule",
+                        args={"rule_text": "Keep notifications quiet after 10pm."},
+                    )
                     part = types.Part(function_call=fc)
                     content = types.Content(role="model", parts=[part])
                     return SimpleNamespace(
@@ -433,7 +435,7 @@ if __name__ == "__main__":
                 return SimpleNamespace(
                     function_calls=[],
                     candidates=[],
-                    text="Lights turned on in the living room.",
+                    text="Got it, I'll keep notifications quiet after 10pm.",
                 )
 
             fake_client = MagicMock(spec=genai.Client)
@@ -461,11 +463,11 @@ if __name__ == "__main__":
             self.assertIn("get_weather", [d.name for d in decls])
             self.assertIn("search_history", [d.name for d in decls])
 
-            turn = asyncio.run(brain.process_input("Arrived Home", is_automation_event=True))
-            self.assertEqual(turn.reply, "Lights turned on in the living room.")
+            turn = asyncio.run(brain.process_input("Quiet hours after 10pm", is_automation_event=True))
+            self.assertEqual(turn.reply, "Got it, I'll keep notifications quiet after 10pm.")
             self.assertEqual(len(turn.tool_calls), 1)
-            self.assertEqual(turn.tool_calls[0]["name"], "control_lights")
-            self.assertIn("[mock] Turned lights on", turn.tool_calls[0]["response"]["result"])
+            self.assertEqual(turn.tool_calls[0]["name"], "save_rule")
+            self.assertIn("Saved rule", turn.tool_calls[0]["response"]["result"])
 
             recent = mem.get_recent_messages(limit=5)
             self.assertEqual(recent[0]["role"], "system_event")
@@ -617,20 +619,15 @@ class TestSetupWizard(unittest.TestCase):
         self.assertEqual(mask_secret("AIzaSy1234567890"), "AIz...890")
 
     def test_full_wizard_writes_secure_env_and_validates_inputs(self) -> None:
-        # Simulate user entering invalid values first, then valid values, including Home Assistant
-        secret_inputs = iter(["gem-test-key-123", "bad-token", "123456:real-bot-token", "ha-token-999"])
+        # Simulate user entering invalid values first, then valid minimal essentials
+        secret_inputs = iter(["gem-test-key-123", "bad-token", "123456:real-bot-token"])
         plain_inputs = iter(
             [
                 "",  # default gemini-3.5-flash-lite
                 "abc",  # invalid user ID -> re-prompt
                 "987654321",  # valid user ID
-                "invalid_backend",  # invalid backend -> re-prompt
-                "home_assistant",  # triggers HA prompts
-                "http://ha.local:8123/",  # trailing slash stripped
-                "light.living_room",
                 "Not/A_Zone",  # invalid timezone -> re-prompt
                 "America/Chicago",
-                "Arrived Home,Left Home",
             ]
         )
         messages: list[str] = []
@@ -641,16 +638,11 @@ class TestSetupWizard(unittest.TestCase):
                 "GEMINI_MODEL",
                 "TELEGRAM_BOT_TOKEN",
                 "TELEGRAM_ALLOWED_USER_ID",
-                "LIGHT_BACKEND",
-                "HOME_ASSISTANT_URL",
-                "HOME_ASSISTANT_TOKEN",
-                "HOME_ASSISTANT_LIGHT_ENTITY",
                 "THEO_TIMEZONE",
-                "THEO_AUTOMATION_TRIGGERS",
             ):
                 os.environ.pop(k, None)
 
-            values = run_setup_wizard(
+            run_setup_wizard(
                 self.env_path,
                 base_dir=self.base,
                 mode="telegram",
@@ -670,12 +662,9 @@ class TestSetupWizard(unittest.TestCase):
         self.assertEqual(saved["GEMINI_MODEL"], "gemini-3.5-flash-lite")
         self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], "123456:real-bot-token")
         self.assertEqual(saved["TELEGRAM_ALLOWED_USER_ID"], "987654321")
-        self.assertEqual(saved["LIGHT_BACKEND"], "home_assistant")
-        self.assertEqual(saved["HOME_ASSISTANT_URL"], "http://ha.local:8123")
-        self.assertEqual(saved["HOME_ASSISTANT_TOKEN"], "ha-token-999")
-        self.assertEqual(saved["HOME_ASSISTANT_LIGHT_ENTITY"], "light.living_room")
         self.assertEqual(saved["THEO_TIMEZONE"], "America/Chicago")
-        self.assertEqual(values["THEO_AUTOMATION_TRIGGERS"], "Arrived Home,Left Home")
+        self.assertNotIn("LIGHT_BACKEND", saved)
+        self.assertNotIn("THEO_AUTOMATION_TRIGGERS", saved)
         self.assertTrue((self.base / ".git").exists())
 
     def test_rerun_preserves_existing_values_and_custom_keys(self) -> None:
@@ -683,7 +672,6 @@ class TestSetupWizard(unittest.TestCase):
             "GEMINI_API_KEY=existing-key\n"
             "TELEGRAM_BOT_TOKEN=111:existing\n"
             "TELEGRAM_ALLOWED_USER_ID=555\n"
-            "LIGHT_BACKEND=mock\n"
             "MY_CUSTOM_FLAG=hello\n",
             encoding="utf-8",
         )
@@ -694,9 +682,7 @@ class TestSetupWizard(unittest.TestCase):
                 "GEMINI_MODEL",
                 "TELEGRAM_BOT_TOKEN",
                 "TELEGRAM_ALLOWED_USER_ID",
-                "LIGHT_BACKEND",
                 "THEO_TIMEZONE",
-                "THEO_AUTOMATION_TRIGGERS",
             ):
                 os.environ.pop(k, None)
 

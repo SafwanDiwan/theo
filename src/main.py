@@ -250,7 +250,6 @@ class TheoApp:
             f"Theodore (Theo) Status\n"
             f"• Model: {self.settings.gemini_model}\n"
             f"• DB: {self.settings.db_path.name} (journal={self.memory.get_journal_mode()}, fts5={fts_label})\n"
-            f"• Light backend: {self.settings.light_backend}\n"
             f"• Memory: {facts_count} facts | {msgs_count} messages | {summaries_count} summaries\n"
             f"• Active rules: {rules_count} | Active plugins: {plugins_count}\n"
             f"• MCP servers: {len(mcp['connected_servers'])} | MCP tools: {len(mcp['tools'])}"
