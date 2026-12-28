@@ -246,9 +246,11 @@ class TheoApp:
         fts_label = "on" if self.memory.fts_enabled else "off"
         plugins_count = len(self.plugin_manager.list_active_plugins())
         mcp = self.mcp_client.list_status()
+        fallback_count = len(self.settings.gemini_fallback_models)
+        strong_count = len(self.settings.gemini_strong_models)
         await update.message.reply_text(
             f"Theodore (Theo) Status\n"
-            f"• Model: {self.settings.gemini_model}\n"
+            f"• Model: {self.settings.gemini_model} (+{fallback_count} fallback, {strong_count} strong)\n"
             f"• DB: {self.settings.db_path.name} (journal={self.memory.get_journal_mode()}, fts5={fts_label})\n"
             f"• Memory: {facts_count} facts | {msgs_count} messages | {summaries_count} summaries\n"
             f"• Active rules: {rules_count} | Active plugins: {plugins_count}\n"

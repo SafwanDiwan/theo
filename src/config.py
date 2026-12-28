@@ -36,10 +36,16 @@ def _parse_int(raw: str | None) -> int | None:
         return None
 
 
-def _parse_triggers(raw: str | None) -> tuple[str, ...]:
-    if not raw or not raw.strip():
+def _parse_csv(raw: str | None, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    if raw is None:
+        return default
+    if not raw.strip():
         return ()
     return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_triggers(raw: str | None) -> tuple[str, ...]:
+    return _parse_csv(raw, default=())
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,18 @@ class Settings:
 
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip())
+    gemini_fallback_models: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_FALLBACK_MODELS"),
+            default=("gemini-3.1-flash-lite",),
+        )
+    )
+    gemini_strong_models: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_STRONG_MODELS"),
+            default=("gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"),
+        )
+    )
 
     telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_allowed_user_id: int | None = field(
