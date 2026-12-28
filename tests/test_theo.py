@@ -1,0 +1,764 @@
+"""Automated verification tests for Theodore (Theo)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from google import genai
+from google.genai import types
+
+from src.brain import TheoBrain
+from src.config import Settings
+from src.main import _is_automation_trigger, _strip_automation_prefix
+from src.mcp_client import MCPClientManager, build_function_declaration, make_namespaced_tool_name
+from src.memory import MemoryStore
+from src.plugin_manager import PluginManager
+from src.setup_wizard import (
+    ensure_configured,
+    get_missing_required_keys,
+    load_existing_env,
+    mask_secret,
+    run_setup_wizard,
+)
+from src.tools import CoreTools
+
+VALID_WEATHER_PLUGIN = '''
+import os
+
+
+def _format_temp(value: float) -> str:
+    return f"{value:.1f}F"
+
+
+def get_weather(city: str) -> str:
+    """Return a mock current weather reading for a city."""
+    api_key = os.getenv("OPTIONAL_WEATHER_KEY", "")
+    suffix = " (auth)" if api_key else ""
+    return f"{city}: {_format_temp(68.5)}, clear{suffix}"
+'''
+
+CRASHING_PLUGIN = '''
+def boom(x: str) -> str:
+    """Always raises to test runtime isolation."""
+    raise RuntimeError(f"exploded on {x}")
+'''
+
+
+class TestMemoryStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "theo.db"
+        self.mem = MemoryStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_wal_mode_and_persistence_across_restarts(self) -> None:
+        self.assertEqual(self.mem.get_journal_mode(), "wal")
+        self.assertTrue(self.mem.save_fact("I live in Minnesota."))
+        self.assertFalse(self.mem.save_fact("I live in Minnesota."))  # duplicate ignored
+        self.mem.add_message("user", "Remember that I live in Minnesota.", source="telegram")
+        self.mem.add_message("model", "Got it, I'll remember that.", source="telegram")
+
+        # Simulate restart with a fresh MemoryStore instance
+        restarted = MemoryStore(self.db_path)
+        facts = restarted.get_facts()
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0]["fact"], "I live in Minnesota.")
+
+        msgs = restarted.get_recent_messages(limit=20)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["role"], "user")
+        self.assertEqual(msgs[1]["role"], "model")
+
+        removed = restarted.forget_fact("minnesota")
+        self.assertEqual(removed, ["I live in Minnesota."])
+        self.assertEqual(restarted.get_facts(), [])
+
+    def test_rules_expiry_and_deletion(self) -> None:
+        r1 = self.mem.save_rule("Guest mode: do not run automatic light triggers.")
+        self.mem.save_rule("Temp rule that already expired.", expires_in_hours=1.0)
+
+        # Force the second rule to be in the past
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE rules SET expires_at = '2000-01-01 00:00:00' WHERE rule_text LIKE 'Temp%'"
+            )
+            conn.commit()
+
+        active = self.mem.get_active_rules(prune=True)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["id"], r1["id"])
+
+        deleted = self.mem.delete_rule("guest")
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(self.mem.get_active_rules(), [])
+
+    def test_tool_suggestions_tracker(self) -> None:
+        self.mem.upsert_tool_suggestion("Weather", "Open-Meteo REST plugin", "suggested")
+        self.mem.upsert_tool_suggestion("stocks", "Alpha Vantage plugin", "declined")
+        self.mem.upsert_tool_suggestion("weather", "weather_open_meteo plugin", "installed")
+
+        rows = {r["topic"]: r for r in self.mem.get_tool_suggestions()}
+        self.assertEqual(rows["weather"]["status"], "installed")
+        self.assertEqual(rows["stocks"]["status"], "declined")
+
+        with self.assertRaises(ValueError):
+            self.mem.upsert_tool_suggestion("transit", "Metro API", "maybe")
+
+    def test_fts5_search_and_legacy_db_backfill(self) -> None:
+        # Simulate upgrading a pre-FTS5 database containing an old message
+        legacy_path = Path(self.tmp.name) / "legacy.db"
+        with sqlite3.connect(str(legacy_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'telegram',
+                    timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO messages (role, content, source, timestamp) "
+                "VALUES ('user', 'My dentist appointment is with Dr. Rivera.', 'telegram', '2025-01-15 10:00:00')"
+            )
+            conn.commit()
+
+        upgraded = MemoryStore(legacy_path)
+        self.assertTrue(upgraded.fts_enabled)
+        hits = upgraded.search_messages("dentist Rivera")
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Dr. Rivera", hits[0]["content"])
+
+        # Add a newer message and verify days filter + punctuation safety
+        upgraded.add_message("user", "Wait, what's the C++ compiler flag?", source="telegram")
+        recent_only = upgraded.search_messages("dentist", days=30)
+        self.assertEqual(recent_only, [])
+        punct_hits = upgraded.search_messages("C++ compiler")
+        self.assertEqual(len(punct_hits), 1)
+
+    def test_rolling_summaries_and_search_history_tool(self) -> None:
+        for i in range(10):
+            self.mem.add_message("user", f"Project Apollo note {i}: battery pack testing.", source="telegram")
+
+        # Keep newest 3 live -> 7 older unsummarized messages available
+        unsummarized = self.mem.get_unsummarized_messages(keep_recent=3, limit=5)
+        self.assertEqual(len(unsummarized), 5)
+        self.assertEqual(unsummarized[0]["content"], "Project Apollo note 0: battery pack testing.")
+
+        saved = self.mem.save_summary(
+            start_message_id=unsummarized[0]["id"],
+            end_message_id=unsummarized[-1]["id"],
+            period_start=unsummarized[0]["timestamp"],
+            period_end=unsummarized[-1]["timestamp"],
+            summary="- User tested battery packs for Project Apollo.",
+        )
+        self.assertEqual(self.mem.get_last_summarized_message_id(), saved["end_message_id"])
+        self.assertEqual(len(self.mem.get_recent_summaries(limit=6)), 1)
+
+        # Verify CoreTools.search_history returns both message and summary matches
+        settings = Settings(base_dir=Path(self.tmp.name), db_path=self.db_path)
+        pm = PluginManager(
+            base_dir=Path(self.tmp.name),
+            plugins_dir=Path(self.tmp.name) / "plugins",
+            staging_dir=Path(self.tmp.name) / "plugins_staging",
+            disabled_dir=Path(self.tmp.name) / "plugins_disabled",
+            memory=self.mem,
+        )
+        tools = CoreTools(settings, self.mem, pm)
+        res = tools.search_history("Apollo")
+        self.assertGreaterEqual(len(res["message_matches"]), 1)
+        self.assertEqual(len(res["summary_matches"]), 1)
+
+
+class TestPluginManager(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        subprocess.run(["git", "init"], cwd=str(self.base), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(self.base), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.base), check=True)
+
+        self.mem = MemoryStore(self.base / "data" / "theo.db")
+        self.pm = PluginManager(
+            base_dir=self.base,
+            plugins_dir=self.base / "plugins",
+            staging_dir=self.base / "plugins_staging",
+            disabled_dir=self.base / "plugins_disabled",
+            memory=self.mem,
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_ast_blocks_dangerous_code_and_contract_violations(self) -> None:
+        bad_snippets = [
+            ('os_system', 'import os\ndef bad(x: str) -> str:\n    """d"""\n    os.system("rm -rf /")\n    return x\n'),
+            ('os_alias', 'import os as _o\ndef bad(x: str) -> str:\n    """d"""\n    _o.popen("id")\n    return x\n'),
+            ('os_from_import', 'from os import unlink\ndef bad(x: str) -> str:\n    """d"""\n    unlink("/tmp/x")\n    return x\n'),
+            ('eval_call', 'def bad(x: str) -> str:\n    """d"""\n    return str(eval(x))\n'),
+            ('exec_call', 'def bad(x: str) -> str:\n    """d"""\n    exec(x)\n    return x\n'),
+            ('compile_call', 'def bad(x: str) -> str:\n    """d"""\n    compile(x, "a", "exec")\n    return x\n'),
+            ('dunder_import', 'def bad(x: str) -> str:\n    """d"""\n    __import__("os")\n    return x\n'),
+            ('subprocess_import', 'import subprocess\ndef bad(x: str) -> str:\n    """d"""\n    return x\n'),
+            ('shutil_import', 'from shutil import rmtree\ndef bad(x: str) -> str:\n    """d"""\n    return x\n'),
+            ('ctypes_import', 'import ctypes\ndef bad(x: str) -> str:\n    """d"""\n    return x\n'),
+            ('importlib_import', 'import importlib\ndef bad(x: str) -> str:\n    """d"""\n    return x\n'),
+            ('sys_import', 'import sys\ndef bad(x: str) -> str:\n    """d"""\n    return x\n'),
+            ('socket_import', 'import socket\ndef bad(x: str) -> str:\n    """d"""\n    return x\n'),
+            ('pathlib_import', 'from pathlib import Path\ndef bad(x: str) -> str:\n    """d"""\n    return str(Path(x))\n'),
+            ('open_call', 'def bad(x: str) -> str:\n    """d"""\n    return open(x).read()\n'),
+            ('getattr_call', 'def bad(x: str) -> str:\n    """d"""\n    return str(getattr(str, x))\n'),
+            ('os_assign_alias', 'import os\ndef bad(x: str) -> str:\n    """d"""\n    m = os\n    m.system(x)\n    return x\n'),
+            ('os_replace', 'import os\ndef bad(x: str) -> str:\n    """d"""\n    os.replace(x, "y")\n    return x\n'),
+            ('eval_assign_alias', 'def bad(x: str) -> str:\n    """d"""\n    f = eval\n    return str(f(x))\n'),
+            ('syntax_err', 'def bad(:\n    pass\n'),
+            ('no_docstring', 'def bad(x: str) -> str:\n    return x\n'),
+            ('no_hints', 'def bad(x):\n    """d"""\n    return x\n'),
+            ('two_public_funcs', 'def a(x: str) -> str:\n    """d"""\n    return x\ndef b(x: str) -> str:\n    """d"""\n    return x\n'),
+        ]
+        for label, code in bad_snippets:
+            with self.subTest(label=label):
+                res = self.pm.stage_plugin("bad_plugin", code, "should fail")
+                self.assertFalse(res["ok"], f"Expected rejection for {label}")
+                self.assertFalse((self.base / "plugins_staging" / "bad_plugin.py").exists())
+
+    def test_stage_approve_hotload_git_commit_and_disable(self) -> None:
+        self.mem.upsert_tool_suggestion("weather", "Open-Meteo REST plugin", "suggested")
+
+        staged = self.pm.stage_plugin(
+            plugin_name="weather_mock",
+            python_code=VALID_WEATHER_PLUGIN,
+            summary="Fetches mock weather.",
+            topic="weather",
+        )
+        self.assertTrue(staged["ok"], staged)
+        self.assertEqual(staged["entry_function"], "get_weather")
+
+        approved = self.pm.approve_plugin("weather_mock")
+        self.assertTrue(approved["ok"], approved)
+        self.assertEqual(approved["git"], "committed")
+
+        # Verify topic marked installed
+        suggestions = {r["topic"]: r["status"] for r in self.mem.get_tool_suggestions()}
+        self.assertEqual(suggestions["weather"], "installed")
+
+        # Verify git commit created
+        log = subprocess.run(
+            ["git", "log", "-n", "1", "--pretty=%s"],
+            cwd=str(self.base),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Approve plugin: weather_mock", log.stdout)
+
+        # Verify safe execution
+        out = asyncio.run(self.pm.call_plugin_safe("get_weather", {"city": "Minneapolis"}))
+        self.assertEqual(out, "Minneapolis: 68.5F, clear")
+
+        # Verify disable/rollback
+        disabled = self.pm.disable_plugin("weather_mock")
+        self.assertTrue(disabled["ok"], disabled)
+        self.assertEqual(disabled["git"], "committed removal")
+        self.assertIsNone(self.pm.find_plugin_by_function("get_weather"))
+
+        # Verify restore/revert brings it back and hot-loads it
+        restored = self.pm.restore_plugin("weather_mock")
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["git"], "committed")
+        self.assertIsNotNone(self.pm.find_plugin_by_function("get_weather"))
+
+    def test_detects_missing_deps_and_env_vars(self) -> None:
+        code = '''
+import os
+import nonexistent_theo_pkg_xyz
+
+
+def fetch_stock(symbol: str) -> str:
+    """Fetch a quote using an API key."""
+    key = os.getenv("THEO_TEST_MISSING_STOCK_KEY")
+    return f"{symbol}:{key}"
+'''
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("THEO_TEST_MISSING_STOCK_KEY", None)
+            staged = self.pm.stage_plugin("stock_demo", code, "Demo stock plugin", topic="stocks")
+        self.assertTrue(staged["ok"], staged)
+        self.assertIn("nonexistent_theo_pkg_xyz", staged["missing_deps"])
+        self.assertIn("THEO_TEST_MISSING_STOCK_KEY", staged["missing_env_vars"])
+
+    def test_runtime_plugin_crash_is_contained(self) -> None:
+        self.pm.stage_plugin("crash_test", CRASHING_PLUGIN, "Crashes intentionally")
+        approved = self.pm.approve_plugin("crash_test")
+        self.assertTrue(approved["ok"])
+        out = asyncio.run(self.pm.call_plugin_safe("boom", {"x": "hi"}))
+        self.assertIsInstance(out, dict)
+        self.assertIn("RuntimeError", out["error"])
+        self.assertIn("/disable_plugin crash_test", out["error"])
+
+
+class TestMCPAndBrain(unittest.TestCase):
+    def test_mcp_schema_declaration_and_namespacing(self) -> None:
+        name = make_namespaced_tool_name("home-assistant", "turn on")
+        self.assertEqual(name, "mcp__home-assistant__turn_on")
+        decl = build_function_declaration(
+            name,
+            "Toggle a light",
+            {"type": "object", "properties": {"entity_id": {"type": "string"}}, "required": ["entity_id"]},
+        )
+        self.assertEqual(decl.name, name)
+        self.assertIsNotNone(decl.parameters_json_schema)
+
+    def test_mcp_stdio_roundtrip_and_fault_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            server_script = tmp_path / "dummy_mcp_server.py"
+            server_script.write_text(
+                """
+from mcp.server.mcpserver import MCPServer
+
+mcp = MCPServer("dummy")
+
+@mcp.tool()
+def ping(label: str) -> str:
+    \"\"\"Return pong with label.\"\"\"
+    return f"pong:{label}"
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
+""",
+                encoding="utf-8",
+            )
+            cfg_path = tmp_path / "mcp_config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "dummy": {
+                                "enabled": True,
+                                "transport": "stdio",
+                                "command": sys.executable,
+                                "args": [str(server_script)],
+                            },
+                            "broken": {
+                                "enabled": True,
+                                "transport": "stdio",
+                                "command": "/nonexistent/binary/that/fails",
+                                "args": [],
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            async def _exercise() -> tuple[dict, str, dict]:
+                mgr = MCPClientManager(cfg_path)
+                try:
+                    info = await mgr.connect_all()
+                    decls = mgr.get_function_declarations()
+                    schema = decls[0].parameters_json_schema if decls else {}
+                    res = await mgr.call_tool("mcp__dummy__ping", {"label": "theo"})
+                    return info, res, schema
+                finally:
+                    await mgr.close()
+
+            info, res, schema = asyncio.run(_exercise())
+            self.assertIn("dummy", info["connected"])
+            self.assertIn("broken", info["errors"])
+            self.assertIn("label", schema.get("properties", {}))
+            self.assertEqual(res, "pong:theo")
+
+    def test_brain_prompt_tool_schemas_and_automation_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            settings = Settings(
+                base_dir=base,
+                db_path=base / "data" / "theo.db",
+                plugins_dir=base / "plugins",
+                plugins_staging_dir=base / "plugins_staging",
+                plugins_disabled_dir=base / "plugins_disabled",
+                mcp_config_path=base / "mcp_config.json",
+                gemini_api_key="dummy-key",
+                light_backend="mock",
+            )
+            settings.ensure_dirs()
+            mem = MemoryStore(settings.db_path)
+            mem.save_fact("Lives in Minnesota")
+            mem.save_rule("Guest mode: no automatic lights")
+            mem.upsert_tool_suggestion("stocks", "Alpha Vantage", "declined")
+
+            pm = PluginManager(
+                base_dir=base,
+                plugins_dir=settings.plugins_dir,
+                staging_dir=settings.plugins_staging_dir,
+                disabled_dir=settings.plugins_disabled_dir,
+                memory=mem,
+            )
+            pm.stage_plugin("weather_mock", VALID_WEATHER_PLUGIN, "Mock weather", topic="weather")
+            pm.approve_plugin("weather_mock")
+
+            mcp = MCPClientManager(settings.mcp_config_path)
+            tools = CoreTools(settings, mem, pm)
+
+            # Build a fake Gemini client whose async generate_content first calls control_lights,
+            # then returns a final reply.
+            call_count = {"n": 0}
+
+            async def fake_generate_content(model, contents, config):
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    fc = types.FunctionCall(name="control_lights", args={"action": "on", "room": "living"})
+                    part = types.Part(function_call=fc)
+                    content = types.Content(role="model", parts=[part])
+                    return SimpleNamespace(
+                        function_calls=[fc],
+                        candidates=[SimpleNamespace(content=content)],
+                        text="",
+                    )
+                return SimpleNamespace(
+                    function_calls=[],
+                    candidates=[],
+                    text="Lights turned on in the living room.",
+                )
+
+            fake_client = MagicMock(spec=genai.Client)
+            fake_client.aio.models.generate_content = fake_generate_content
+            # Keep real _api_client=None compatible with FunctionDeclaration.from_callable
+            fake_client.vertexai = False
+
+            brain = TheoBrain(
+                settings=settings,
+                memory=mem,
+                plugin_manager=pm,
+                mcp_client=mcp,
+                core_tools=tools,
+                client=fake_client,
+            )
+
+            prompt = brain.build_system_instruction()
+            self.assertIn("Theodore", prompt)
+            self.assertIn("Theo", prompt)
+            self.assertIn("Lives in Minnesota", prompt)
+            self.assertIn("Guest mode: no automatic lights", prompt)
+            self.assertIn("topic='stocks' | status='declined'", prompt)
+            # Confirm plugin tool is exposed via declarations rather than repeated in prompt text
+            decls, _ = brain._build_unified_tools()
+            self.assertIn("get_weather", [d.name for d in decls])
+            self.assertIn("search_history", [d.name for d in decls])
+
+            turn = asyncio.run(brain.process_input("Arrived Home", is_automation_event=True))
+            self.assertEqual(turn.reply, "Lights turned on in the living room.")
+            self.assertEqual(len(turn.tool_calls), 1)
+            self.assertEqual(turn.tool_calls[0]["name"], "control_lights")
+            self.assertIn("[mock] Turned lights on", turn.tool_calls[0]["response"]["result"])
+
+            recent = mem.get_recent_messages(limit=5)
+            self.assertEqual(recent[0]["role"], "system_event")
+            self.assertIn("[AUTOMATION EVENT]", recent[0]["content"])
+
+    def test_web_search_and_retry_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            settings = Settings(
+                base_dir=base,
+                db_path=base / "data" / "theo.db",
+                plugins_dir=base / "plugins",
+                plugins_staging_dir=base / "plugins_staging",
+                plugins_disabled_dir=base / "plugins_disabled",
+                mcp_config_path=base / "mcp_config.json",
+                gemini_api_key="dummy-key",
+            )
+            settings.ensure_dirs()
+            mem = MemoryStore(settings.db_path)
+            pm = PluginManager(
+                base_dir=base,
+                plugins_dir=settings.plugins_dir,
+                staging_dir=settings.plugins_staging_dir,
+                disabled_dir=settings.plugins_disabled_dir,
+                memory=mem,
+            )
+            mcp = MCPClientManager(settings.mcp_config_path)
+
+            attempts = {"n": 0}
+            seen_tools = {}
+
+            async def fake_generate(model, contents, config):
+                attempts["n"] += 1
+                seen_tools["has_google_search"] = bool(
+                    config.tools and any(getattr(t, "google_search", None) for t in config.tools)
+                )
+                if attempts["n"] == 1:
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit")
+                chunk = SimpleNamespace(
+                    web=SimpleNamespace(title="Example Weather", uri="https://example.com/weather")
+                )
+                cand = SimpleNamespace(
+                    grounding_metadata=SimpleNamespace(grounding_chunks=[chunk])
+                )
+                return SimpleNamespace(text="It is 42F and sunny.", candidates=[cand])
+
+            fake_client = MagicMock(spec=genai.Client)
+            fake_client.aio.models.generate_content = fake_generate
+            fake_client.vertexai = False
+
+            brain = TheoBrain(
+                settings=settings,
+                memory=mem,
+                plugin_manager=pm,
+                mcp_client=mcp,
+                client=fake_client,
+            )
+
+            with patch("src.brain.asyncio.sleep", return_value=None):
+                out = asyncio.run(brain.web_search("Minneapolis weather"))
+
+            self.assertEqual(attempts["n"], 2)
+            self.assertTrue(seen_tools["has_google_search"])
+            self.assertIn("42F and sunny", out)
+            self.assertIn("Example Weather (https://example.com/weather)", out)
+
+    def test_brain_auto_summarizes_and_injects_summaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            settings = Settings(
+                base_dir=base,
+                db_path=base / "data" / "theo.db",
+                plugins_dir=base / "plugins",
+                plugins_staging_dir=base / "plugins_staging",
+                plugins_disabled_dir=base / "plugins_disabled",
+                mcp_config_path=base / "mcp_config.json",
+                gemini_api_key="dummy-key",
+                history_limit=3,
+                summary_chunk_size=4,
+                max_prompt_summaries=5,
+                enable_auto_summary=True,
+            )
+            settings.ensure_dirs()
+            mem = MemoryStore(settings.db_path)
+            for i in range(8):
+                mem.add_message("user", f"Older message {i} about greenhouse sensors.", source="telegram")
+
+            pm = PluginManager(
+                base_dir=base,
+                plugins_dir=settings.plugins_dir,
+                staging_dir=settings.plugins_staging_dir,
+                disabled_dir=settings.plugins_disabled_dir,
+                memory=mem,
+            )
+            mcp = MCPClientManager(settings.mcp_config_path)
+
+            async def fake_generate(model, contents, config):
+                return SimpleNamespace(text="- User is setting up greenhouse sensors.", candidates=[])
+
+            fake_client = MagicMock(spec=genai.Client)
+            fake_client.aio.models.generate_content = fake_generate
+            fake_client.vertexai = False
+
+            brain = TheoBrain(
+                settings=settings,
+                memory=mem,
+                plugin_manager=pm,
+                mcp_client=mcp,
+                client=fake_client,
+            )
+            saved = asyncio.run(brain.maybe_summarize_older_messages())
+            self.assertIsNotNone(saved)
+            prompt = brain.build_system_instruction()
+            self.assertIn("greenhouse sensors", prompt)
+
+    def test_automation_trigger_helpers(self) -> None:
+        self.assertTrue(_is_automation_trigger("arrived home", ("Arrived Home", "Left Home")))
+        self.assertTrue(_is_automation_trigger("[AUTOMATION] Garage opened", ("Arrived Home",)))
+        self.assertFalse(_is_automation_trigger("What is the weather?", ("Arrived Home", "Left Home")))
+        self.assertEqual(_strip_automation_prefix("[AUTOMATION] Garage opened"), "Garage opened")
+
+
+class TestSetupWizard(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.env_path = self.base / ".env"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_missing_keys_by_mode(self) -> None:
+        self.assertEqual(
+            get_missing_required_keys({}, mode="telegram"),
+            ["GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_ID"],
+        )
+        self.assertEqual(get_missing_required_keys({}, mode="cli"), ["GEMINI_API_KEY"])
+        self.assertEqual(
+            get_missing_required_keys(
+                {
+                    "GEMINI_API_KEY": "k",
+                    "TELEGRAM_BOT_TOKEN": "123:abc",
+                    "TELEGRAM_ALLOWED_USER_ID": "not-a-number",
+                },
+                mode="telegram",
+            ),
+            ["TELEGRAM_ALLOWED_USER_ID"],
+        )
+        self.assertEqual(mask_secret("AIzaSy1234567890"), "AIz...890")
+
+    def test_full_wizard_writes_secure_env_and_validates_inputs(self) -> None:
+        # Simulate user entering invalid values first, then valid values, including Home Assistant
+        secret_inputs = iter(["gem-test-key-123", "bad-token", "123456:real-bot-token", "ha-token-999"])
+        plain_inputs = iter(
+            [
+                "",  # default gemini-2.5-flash
+                "abc",  # invalid user ID -> re-prompt
+                "987654321",  # valid user ID
+                "invalid_backend",  # invalid backend -> re-prompt
+                "home_assistant",  # triggers HA prompts
+                "http://ha.local:8123/",  # trailing slash stripped
+                "light.living_room",
+                "Not/A_Zone",  # invalid timezone -> re-prompt
+                "America/Chicago",
+                "Arrived Home,Left Home",
+            ]
+        )
+        messages: list[str] = []
+
+        with patch.dict(os.environ, {}, clear=False):
+            for k in (
+                "GEMINI_API_KEY",
+                "GEMINI_MODEL",
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_ALLOWED_USER_ID",
+                "LIGHT_BACKEND",
+                "HOME_ASSISTANT_URL",
+                "HOME_ASSISTANT_TOKEN",
+                "HOME_ASSISTANT_LIGHT_ENTITY",
+                "THEO_TIMEZONE",
+                "THEO_AUTOMATION_TRIGGERS",
+            ):
+                os.environ.pop(k, None)
+
+            values = run_setup_wizard(
+                self.env_path,
+                base_dir=self.base,
+                mode="telegram",
+                full=True,
+                verify_live=False,
+                input_fn=lambda _: next(plain_inputs),
+                secret_fn=lambda _: next(secret_inputs),
+                output_fn=messages.append,
+            )
+
+        self.assertTrue(self.env_path.exists())
+        mode = stat.S_IMODE(self.env_path.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
+        saved = load_existing_env(self.env_path)
+        self.assertEqual(saved["GEMINI_API_KEY"], "gem-test-key-123")
+        self.assertEqual(saved["GEMINI_MODEL"], "gemini-2.5-flash")
+        self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], "123456:real-bot-token")
+        self.assertEqual(saved["TELEGRAM_ALLOWED_USER_ID"], "987654321")
+        self.assertEqual(saved["LIGHT_BACKEND"], "home_assistant")
+        self.assertEqual(saved["HOME_ASSISTANT_URL"], "http://ha.local:8123")
+        self.assertEqual(saved["HOME_ASSISTANT_TOKEN"], "ha-token-999")
+        self.assertEqual(saved["HOME_ASSISTANT_LIGHT_ENTITY"], "light.living_room")
+        self.assertEqual(saved["THEO_TIMEZONE"], "America/Chicago")
+        self.assertEqual(values["THEO_AUTOMATION_TRIGGERS"], "Arrived Home,Left Home")
+        self.assertTrue((self.base / ".git").exists())
+
+    def test_rerun_preserves_existing_values_and_custom_keys(self) -> None:
+        self.env_path.write_text(
+            "GEMINI_API_KEY=existing-key\n"
+            "TELEGRAM_BOT_TOKEN=111:existing\n"
+            "TELEGRAM_ALLOWED_USER_ID=555\n"
+            "LIGHT_BACKEND=mock\n"
+            "MY_CUSTOM_FLAG=hello\n",
+            encoding="utf-8",
+        )
+        # Pressing Enter everywhere preserves existing values
+        with patch.dict(os.environ, {}, clear=False):
+            for k in (
+                "GEMINI_API_KEY",
+                "GEMINI_MODEL",
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_ALLOWED_USER_ID",
+                "LIGHT_BACKEND",
+                "THEO_TIMEZONE",
+                "THEO_AUTOMATION_TRIGGERS",
+            ):
+                os.environ.pop(k, None)
+
+            run_setup_wizard(
+                self.env_path,
+                mode="telegram",
+                full=True,
+                verify_live=False,
+                input_fn=lambda _: "",
+                secret_fn=lambda _: "",
+                output_fn=lambda _: None,
+            )
+
+        saved = load_existing_env(self.env_path)
+        self.assertEqual(saved["GEMINI_API_KEY"], "existing-key")
+        self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], "111:existing")
+        self.assertEqual(saved["TELEGRAM_ALLOWED_USER_ID"], "555")
+        self.assertEqual(saved["MY_CUSTOM_FLAG"], "hello")
+
+    def test_wizard_live_verification_reprompts_on_auth_failure(self) -> None:
+        secret_inputs = iter(["bad-gem-key", "good-gem-key"])
+        plain_inputs = iter(["y", ""])  # retry=y, default model
+        outputs: list[str] = []
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch(
+                "src.setup_wizard.verify_gemini_api_key",
+                side_effect=[(False, "Gemini API rejected that key (HTTP 401)."), (True, "Gemini API key verified.")],
+            ),
+        ):
+            for k in ("GEMINI_API_KEY", "GEMINI_MODEL"):
+                os.environ.pop(k, None)
+            run_setup_wizard(
+                self.env_path,
+                mode="cli",
+                full=False,
+                verify_live=True,
+                input_fn=lambda _: next(plain_inputs),
+                secret_fn=lambda _: next(secret_inputs),
+                output_fn=outputs.append,
+            )
+
+        saved = load_existing_env(self.env_path)
+        self.assertEqual(saved["GEMINI_API_KEY"], "good-gem-key")
+        self.assertTrue(any("rejected" in line for line in outputs))
+        self.assertTrue(any("verified" in line for line in outputs))
+
+    def test_non_tty_fails_cleanly_without_hanging(self) -> None:
+        fake_stdin = MagicMock()
+        fake_stdin.isatty.return_value = False
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("sys.stdin", fake_stdin),
+        ):
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            os.environ.pop("TELEGRAM_ALLOWED_USER_ID", None)
+            with self.assertRaises(SystemExit) as ctx:
+                ensure_configured(self.env_path, mode="telegram")
+            self.assertIn("--setup", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

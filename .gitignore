@@ -1,0 +1,28 @@
+# Secrets & local env
+.env
+*.env.local
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Runtime data & staging
+data/*.db
+data/*.db-wal
+data/*.db-shm
+plugins_staging/*
+!plugins_staging/.gitkeep
+plugins_disabled/*
+!plugins_disabled/.gitkeep
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Local experiments kept out of GitHub
+bots/
+theo_personal_assistant_blueprint.md

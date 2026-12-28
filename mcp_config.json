@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "time": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-time"]
+    },
+    "home_assistant": {
+      "enabled": false,
+      "transport": "sse",
+      "url": "http://localhost:8123/mcp_server/sse",
+      "headers": {
+        "Authorization": "Bearer YOUR_HA_TOKEN"
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=Theodore (Theo) Personal Assistant Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<your-user>
+WorkingDirectory=/home/<your-user>/services/theo
+EnvironmentFile=/home/<your-user>/services/theo/.env
+ExecStart=/home/<your-user>/services/theo/.venv/bin/python -m src.main
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Basic hardening while still allowing git commits & plugin loading
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

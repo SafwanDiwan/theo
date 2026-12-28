@@ -1,0 +1,92 @@
+"""Centralized configuration and paths for Theodore (Theo)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BASE_DIR / ".env"
+load_dotenv(ENV_PATH)
+
+
+def reload_env(env_path: Path = ENV_PATH) -> None:
+    """Reload environment variables from ``.env`` after the setup wizard runs."""
+    load_dotenv(env_path, override=True)
+
+
+def _resolve_path(raw: str | None, default_relative: str) -> Path:
+    if not raw:
+        return BASE_DIR / default_relative
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        return BASE_DIR / path
+    return path
+
+
+def _parse_int(raw: str | None) -> int | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def _parse_triggers(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return ("Arrived Home", "Left Home")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+@dataclass(frozen=True)
+class Settings:
+    base_dir: Path = BASE_DIR
+    db_path: Path = field(default_factory=lambda: _resolve_path(os.getenv("THEO_DB_PATH"), "data/theo.db"))
+    plugins_dir: Path = field(default_factory=lambda: BASE_DIR / "plugins")
+    plugins_staging_dir: Path = field(default_factory=lambda: BASE_DIR / "plugins_staging")
+    plugins_disabled_dir: Path = field(default_factory=lambda: BASE_DIR / "plugins_disabled")
+    mcp_config_path: Path = field(
+        default_factory=lambda: _resolve_path(os.getenv("THEO_MCP_CONFIG"), "mcp_config.json")
+    )
+
+    gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
+    gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
+
+    telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+    telegram_allowed_user_id: int | None = field(
+        default_factory=lambda: _parse_int(os.getenv("TELEGRAM_ALLOWED_USER_ID"))
+    )
+
+    light_backend: str = field(default_factory=lambda: os.getenv("LIGHT_BACKEND", "mock").strip().lower())
+    home_assistant_url: str = field(default_factory=lambda: os.getenv("HOME_ASSISTANT_URL", "").strip().rstrip("/"))
+    home_assistant_token: str = field(default_factory=lambda: os.getenv("HOME_ASSISTANT_TOKEN", "").strip())
+    home_assistant_light_entity: str = field(
+        default_factory=lambda: os.getenv("HOME_ASSISTANT_LIGHT_ENTITY", "light.all_lights").strip()
+    )
+
+    timezone: str = field(default_factory=lambda: os.getenv("THEO_TIMEZONE", "").strip())
+    history_limit: int = field(default_factory=lambda: _parse_int(os.getenv("THEO_HISTORY_LIMIT")) or 20)
+    summary_chunk_size: int = field(
+        default_factory=lambda: _parse_int(os.getenv("THEO_SUMMARY_CHUNK_SIZE")) or 30
+    )
+    max_prompt_summaries: int = field(
+        default_factory=lambda: _parse_int(os.getenv("THEO_MAX_SUMMARIES")) or 6
+    )
+    enable_auto_summary: bool = field(
+        default_factory=lambda: os.getenv("THEO_AUTO_SUMMARY", "true").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
+    automation_triggers: tuple[str, ...] = field(
+        default_factory=lambda: _parse_triggers(os.getenv("THEO_AUTOMATION_TRIGGERS"))
+    )
+    max_tool_rounds: int = 8
+
+    def ensure_dirs(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.plugins_staging_dir.mkdir(parents=True, exist_ok=True)
+        self.plugins_disabled_dir.mkdir(parents=True, exist_ok=True)
