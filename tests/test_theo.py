@@ -621,7 +621,7 @@ class TestSetupWizard(unittest.TestCase):
         secret_inputs = iter(["gem-test-key-123", "bad-token", "123456:real-bot-token", "ha-token-999"])
         plain_inputs = iter(
             [
-                "",  # default gemini-2.5-flash
+                "",  # default gemini-3.5-flash-lite
                 "abc",  # invalid user ID -> re-prompt
                 "987654321",  # valid user ID
                 "invalid_backend",  # invalid backend -> re-prompt
@@ -667,7 +667,7 @@ class TestSetupWizard(unittest.TestCase):
 
         saved = load_existing_env(self.env_path)
         self.assertEqual(saved["GEMINI_API_KEY"], "gem-test-key-123")
-        self.assertEqual(saved["GEMINI_MODEL"], "gemini-2.5-flash")
+        self.assertEqual(saved["GEMINI_MODEL"], "gemini-3.5-flash-lite")
         self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], "123456:real-bot-token")
         self.assertEqual(saved["TELEGRAM_ALLOWED_USER_ID"], "987654321")
         self.assertEqual(saved["LIGHT_BACKEND"], "home_assistant")

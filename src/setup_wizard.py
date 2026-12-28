@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values, load_dotenv
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LIGHT_BACKEND = "mock"
 DEFAULT_HA_URL = "http://localhost:8123"
 DEFAULT_HA_ENTITY = "light.all_lights"
@@ -363,7 +363,7 @@ def run_setup_wizard(
             "Gemini model",
             default=values.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
             required=True,
-            help_text="Recommended: gemini-2.5-flash (fast, free-tier friendly).",
+            help_text="Recommended: gemini-3.5-flash-lite (fast, free-tier friendly).",
             input_fn=input_fn,
             secret_fn=secret_fn,
             output_fn=output_fn,
