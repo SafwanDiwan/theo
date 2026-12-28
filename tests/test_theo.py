@@ -561,13 +561,11 @@ if __name__ == "__main__":
             attempts = {"n": 0}
             seen_tools = {}
 
-            async def fake_generate(model, contents, config):
+            async def fake_grounded_ok(model, contents, config):
                 attempts["n"] += 1
                 seen_tools["has_google_search"] = bool(
                     config.tools and any(getattr(t, "google_search", None) for t in config.tools)
                 )
-                if attempts["n"] == 1:
-                    raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit")
                 chunk = SimpleNamespace(
                     web=SimpleNamespace(title="Example Weather", uri="https://example.com/weather")
                 )
@@ -577,7 +575,7 @@ if __name__ == "__main__":
                 return SimpleNamespace(text="It is 42F and sunny.", candidates=[cand])
 
             fake_client = MagicMock(spec=genai.Client)
-            fake_client.aio.models.generate_content = fake_generate
+            fake_client.aio.models.generate_content = fake_grounded_ok
             fake_client.vertexai = False
 
             brain = TheoBrain(
@@ -588,13 +586,49 @@ if __name__ == "__main__":
                 client=fake_client,
             )
 
-            with patch("src.brain.asyncio.sleep", return_value=None):
-                out = asyncio.run(brain.web_search("Minneapolis weather"))
-
-            self.assertEqual(attempts["n"], 2)
+            # 1. Grounded Gemini Google Search path
+            out = asyncio.run(brain.web_search("Minneapolis weather"))
+            self.assertEqual(attempts["n"], 1)
             self.assertTrue(seen_tools["has_google_search"])
             self.assertIn("42F and sunny", out)
             self.assertIn("Example Weather (https://example.com/weather)", out)
+
+            # 2. Grounding 429 -> instant DuckDuckGo Lite fallback + cooldown skips grounding next time
+            grounding_calls = {"n": 0}
+
+            async def fake_429(model, contents, config):
+                grounding_calls["n"] += 1
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+            fake_client.aio.models.generate_content = fake_429
+            fake_ddg = [
+                {
+                    "title": "Minneapolis Weather",
+                    "url": "https://weather.example/mpls",
+                    "snippet": "Clear and 42F.",
+                }
+            ]
+            with patch.object(TheoBrain, "_ddg_lite_search", return_value=fake_ddg):
+                fb1 = asyncio.run(brain.web_search("Minneapolis weather"))
+                fb2 = asyncio.run(brain.web_search("St Paul weather"))
+
+            self.assertEqual(grounding_calls["n"], 1)  # cooled down on second call
+            self.assertIn("Minneapolis Weather (https://weather.example/mpls)", fb1)
+            self.assertIn("Clear and 42F.", fb2)
+
+            # 3. Verify DuckDuckGo Lite HTML parser
+            from src.brain import _DDGLiteParser
+
+            sample_html = (
+                '<table><tr><td><a class="result-link" href="https://example.com/a">Title A</a></td></tr>'
+                '<tr><td class="result-snippet">Snippet <b>text</b> here.</td></tr></table>'
+            )
+            parser = _DDGLiteParser()
+            parser.feed(sample_html)
+            self.assertEqual(
+                parser.results,
+                [{"title": "Title A", "url": "https://example.com/a", "snippet": "Snippet text here."}],
+            )
 
     def test_model_failover_and_ask_strong_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

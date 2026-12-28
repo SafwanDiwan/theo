@@ -6,12 +6,15 @@ import asyncio
 import inspect
 import io
 import logging
+import time
 import wave
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+import httpx
 from google import genai
 from google.genai import types
 
@@ -22,6 +25,47 @@ from src.plugin_manager import PluginManager
 from src.tools import CoreTools
 
 logger = logging.getLogger(__name__)
+
+
+class _DDGLiteParser(HTMLParser):
+    """Minimal stdlib HTML parser for DuckDuckGo Lite search results."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[dict[str, str]] = []
+        self._in_link = False
+        self._in_snippet = False
+        self._cur_url = ""
+        self._cur_title: list[str] = []
+        self._cur_snippet: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        d = dict(attrs)
+        cls = d.get("class") or ""
+        if tag == "a" and "result-link" in cls:
+            self._in_link = True
+            self._cur_url = d.get("href") or ""
+            self._cur_title = []
+        elif tag == "td" and "result-snippet" in cls:
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_link:
+            self._in_link = False
+            title = " ".join("".join(self._cur_title).split())
+            if title and self._cur_url:
+                self.results.append({"title": title, "url": self._cur_url, "snippet": ""})
+        elif tag == "td" and self._in_snippet:
+            self._in_snippet = False
+            if self.results:
+                self.results[-1]["snippet"] = " ".join("".join(self._cur_snippet).split())
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
 
 
 @dataclass
@@ -50,6 +94,7 @@ class TheoBrain:
         self.core_tools = core_tools or CoreTools(settings, memory, plugin_manager)
         self._client = client
         self._beta_client: genai.Client | None = None
+        self._grounding_cooldown_until: float = 0.0
 
     @property
     def client(self) -> genai.Client:
@@ -374,12 +419,27 @@ class TheoBrain:
             wf.writeframes(pcm_bytes)
         return buf.getvalue()
 
-    async def web_search(self, query: str) -> str:
-        """Search the web using Google Search grounding via the Gemini API.
+    @staticmethod
+    def _ddg_lite_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
+        resp = httpx.post(
+            "https://lite.duckduckgo.com/lite/",
+            data={"q": query},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10.0,
+            follow_redirects=True,
+        )
+        resp.raise_for_status()
+        parser = _DDGLiteParser()
+        parser.feed(resp.text)
+        return parser.results[:max_results]
 
-        Use this as a fallback for live facts (weather, stocks, news, transit, etc.)
-        when no dedicated plugin or MCP tool is installed. After answering, follow the
-        Capability-Gap Advisor rule if the topic is not already declined or installed.
+    async def web_search(self, query: str) -> str:
+        """Search the web for current information.
+
+        Uses Gemini Google Search grounding when quota is available and automatically
+        falls back to keyless DuckDuckGo Lite search if grounding hits a free-tier 429.
+        After answering, follow the Capability-Gap Advisor approach if a dedicated API
+        plugin would be significantly better.
 
         Args:
             query: The search query string.
@@ -387,24 +447,53 @@ class TheoBrain:
         cleaned = query.strip()
         if not cleaned:
             return "No search query provided."
+
+        # Try Gemini Google Search grounding first unless it recently hit quota/429
+        now = time.monotonic()
+        if now >= self._grounding_cooldown_until:
+            try:
+                config = types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.2,
+                )
+                response, _ = await self._generate_with_models(
+                    models=self._primary_model_chain(),
+                    contents=f"Answer concisely using current web results: {cleaned}",
+                    config=config,
+                    max_attempts_per_model=1,
+                    timeout_seconds=12.0,
+                )
+                answer = (response.text or "").strip() or "No summary returned."
+                sources = self._extract_grounding_sources(response)
+                if sources:
+                    return f"{answer}\n\nSources:\n" + "\n".join(f"- {s}" for s in sources[:5])
+                return answer
+            except Exception as exc:
+                msg_upper = str(exc).upper()
+                if "429" in msg_upper or "RESOURCE_EXHAUSTED" in msg_upper:
+                    # Free-tier AI Studio keys commonly have 0/low grounding quota;
+                    # cool down for 30 minutes so searches stay fast via fallback.
+                    self._grounding_cooldown_until = now + 1800.0
+                    logger.info(
+                        "Gemini Google Search grounding quota hit (429); switching to DuckDuckGo Lite fallback for 30m."
+                    )
+                else:
+                    logger.warning("Gemini Google Search grounding failed (%s); falling back to DuckDuckGo Lite.", exc)
+
         try:
-            config = types.GenerateContentConfig(
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-                temperature=0.2,
-            )
-            response, _ = await self._generate_with_models(
-                models=self._primary_model_chain(),
-                contents=f"Answer concisely using current web results: {cleaned}",
-                config=config,
-            )
-            answer = (response.text or "").strip() or "No summary returned."
-            sources = self._extract_grounding_sources(response)
-            if sources:
-                return f"{answer}\n\nSources:\n" + "\n".join(f"- {s}" for s in sources[:5])
-            return answer
+            results = await asyncio.to_thread(self._ddg_lite_search, cleaned, 5)
         except Exception as exc:
-            logger.warning("Gemini Google Search grounding failed: %s", exc)
-            return f"Web search failed ({type(exc).__name__}: {exc})."
+            logger.warning("DuckDuckGo Lite fallback search failed: %s", exc)
+            return f"Web search unavailable ({type(exc).__name__}: {exc})."
+
+        if not results:
+            return f"No web results found for '{cleaned}'."
+
+        lines = [f"Web search results for '{cleaned}':"]
+        for idx, item in enumerate(results, 1):
+            snippet = f" — {item['snippet']}" if item["snippet"] else ""
+            lines.append(f"{idx}. {item['title']} ({item['url']}){snippet}")
+        return "\n".join(lines)
 
     @staticmethod
     def _extract_grounding_sources(response: Any) -> list[str]:
