@@ -100,6 +100,7 @@ class Settings:
             ),
         )
     )
+    thinking_level: str = field(default_factory=lambda: os.getenv("THEO_THINKING_LEVEL", "MINIMAL").strip().upper())
     voice_host: str = field(default_factory=lambda: os.getenv("THEO_VOICE_HOST", "127.0.0.1").strip())
     voice_port: int = field(default_factory=lambda: _parse_int(os.getenv("THEO_VOICE_PORT")) or 8765)
 

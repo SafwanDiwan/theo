@@ -10,7 +10,7 @@ import sys
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -289,6 +289,17 @@ class TheoApp:
         is_auto = _is_automation_trigger(raw_text, self.settings.automation_triggers)
         processed_text = _strip_automation_prefix(raw_text) if is_auto else raw_text
 
+        async def _typing_pulse() -> None:
+            try:
+                while True:
+                    await context.bot.send_chat_action(
+                        chat_id=update.effective_chat.id, action=ChatAction.TYPING
+                    )
+                    await asyncio.sleep(4.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        pulse_task = asyncio.create_task(_typing_pulse())
         async with self._turn_lock:
             try:
                 result = await self.brain.process_input(
@@ -302,6 +313,8 @@ class TheoApp:
                     f"Hit an error while thinking: {type(exc).__name__}: {exc}"
                 )
                 return
+            finally:
+                pulse_task.cancel()
 
         for chunk in _chunk_text(result.reply):
             await update.message.reply_text(chunk)
@@ -549,10 +562,12 @@ class TheoApp:
                     continue
                 is_auto = _is_automation_trigger(raw, self.settings.automation_triggers)
                 text = _strip_automation_prefix(raw) if is_auto else raw
+                print("  [thinking...]", flush=True)
                 result = await self.brain.process_input(
                     text,
                     source="cli",
                     is_automation_event=is_auto,
+                    on_status=lambda msg: print(f"  [{msg}]", flush=True),
                 )
                 print(f"theo> {result.reply}")
                 for approval in result.pending_approvals:

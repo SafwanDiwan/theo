@@ -212,6 +212,15 @@ class TheoBrain:
             for token in ("NOT_FOUND", "404", "RESOURCE_EXHAUSTED", "429", "UNAVAILABLE", "503", "DEADLINE_EXCEEDED")
         )
 
+    def _build_thinking_config(self) -> types.ThinkingConfig | None:
+        level = self.settings.thinking_level
+        if not level or level in ("OFF", "NONE", "DEFAULT"):
+            return None
+        try:
+            return types.ThinkingConfig(thinking_level=level)
+        except Exception:
+            return None
+
     async def _generate_with_models(
         self,
         *,
@@ -225,21 +234,31 @@ class TheoBrain:
         target_client = api_client or self.client
         last_exc: Exception | None = None
         for idx, model_name in enumerate(models):
+            cur_config = config
             for attempt in range(1, max_attempts_per_model + 1):
                 try:
                     response = await target_client.aio.models.generate_content(
                         model=model_name,
                         contents=contents,
-                        config=config,
+                        config=cur_config,
                     )
                     if idx > 0:
                         logger.info("Fell back to model '%s'", model_name)
                     return response, model_name
                 except Exception as exc:
                     last_exc = exc
+                    msg_upper = str(exc).upper()
+                    # Some models reject thinking_level; retry once without it on the same model
+                    if (
+                        cur_config.thinking_config is not None
+                        and "INVALID_ARGUMENT" in msg_upper
+                        and attempt == 1
+                    ):
+                        cur_config = cur_config.model_copy(update={"thinking_config": None})
+                        continue
                     has_next_model = idx < len(models) - 1
                     is_quota_or_missing = any(
-                        tok in str(exc).upper() for tok in ("RESOURCE_EXHAUSTED", "429", "NOT_FOUND", "404")
+                        tok in msg_upper for tok in ("RESOURCE_EXHAUSTED", "429", "NOT_FOUND", "404")
                     ) or (getattr(exc, "code", None) in (404, 429))
 
                     # On quota/404 when another model exists, fail over immediately without wasting sleep
@@ -464,6 +483,7 @@ class TheoBrain:
         text: str,
         source: str = "telegram",
         is_automation_event: bool = False,
+        on_status: Callable[[str], Any] | None = None,
     ) -> TurnResult:
         if is_automation_event:
             stored_text = (
@@ -486,6 +506,7 @@ class TheoBrain:
             system_instruction=system_instruction,
             tools=[types.Tool(function_declarations=declarations)] if declarations else None,
             temperature=0.3,
+            thinking_config=self._build_thinking_config(),
         )
 
         executed_calls: list[dict[str, Any]] = []
@@ -512,6 +533,10 @@ class TheoBrain:
                 fn_name = fc.name or ""
                 fn_args = dict(fc.args) if fc.args else {}
                 logger.info("Tool call (round %d): %s(%s)", round_idx + 1, fn_name, fn_args)
+                if on_status is not None:
+                    res = on_status(f"using {fn_name}...")
+                    if inspect.isawaitable(res):
+                        await res
 
                 payload = await self._dispatch_tool(fn_name, fn_args, core_dispatch)
                 executed_calls.append({"name": fn_name, "args": fn_args, "response": payload})
