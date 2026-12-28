@@ -455,6 +455,7 @@ class PluginManager:
                 logger.warning("Could not parse metadata for %s: %s", plugin_name, exc)
 
         target_py = self._active_path(plugin_name)
+        meta_backup = meta_path.read_text(encoding="utf-8") if meta_path.exists() else None
         shutil.move(str(staged_py), str(target_py))
         if meta_path.exists():
             meta_path.unlink()
@@ -462,9 +463,18 @@ class PluginManager:
         try:
             loaded = self._load_single_plugin(plugin_name, target_py)
         except Exception as exc:
-            # Roll back immediately if importing fails
-            target_py.unlink(missing_ok=True)
-            return {"ok": False, "error": f"Failed to hot-load plugin '{plugin_name}': {exc}"}
+            # Keep the draft staged so the user can install missing packages / fix it
+            shutil.move(str(target_py), str(staged_py))
+            if meta_backup is not None:
+                meta_path.write_text(meta_backup, encoding="utf-8")
+            hint = ""
+            if isinstance(exc, ModuleNotFoundError) and exc.name:
+                hint = f" (install it with: pip install {exc.name}, then approve again)"
+            return {
+                "ok": False,
+                "error": f"Failed to hot-load plugin '{plugin_name}': {exc}{hint}",
+                "kept_staged": True,
+            }
 
         git_result = self._git_commit_file(target_py, f"Approve plugin: {plugin_name}")
 

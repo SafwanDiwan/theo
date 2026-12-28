@@ -301,6 +301,14 @@ def fetch_stock(symbol: str) -> str:
         self.assertIn("nonexistent_theo_pkg_xyz", staged["missing_deps"])
         self.assertIn("THEO_TEST_MISSING_STOCK_KEY", staged["missing_env_vars"])
 
+        # Failed import keeps draft staged with a pip install hint
+        failed = self.pm.approve_plugin("stock_demo")
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed.get("kept_staged"))
+        self.assertIn("pip install nonexistent_theo_pkg_xyz", failed["error"])
+        self.assertTrue((self.base / "plugins_staging" / "stock_demo.py").exists())
+        self.assertTrue((self.base / "plugins_staging" / "stock_demo.meta.json").exists())
+
     def test_runtime_plugin_crash_is_contained(self) -> None:
         self.pm.stage_plugin("crash_test", CRASHING_PLUGIN, "Crashes intentionally")
         approved = self.pm.approve_plugin("crash_test")

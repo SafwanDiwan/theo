@@ -573,6 +573,10 @@ class TheoApp:
                 for approval in result.pending_approvals:
                     name = approval["plugin_name"]
                     print(f"\n[STAGED PLUGIN] {name}: {approval['summary']}")
+                    if approval.get("missing_deps"):
+                        print(f"[WARNING] Missing package(s): {', '.join(approval['missing_deps'])}")
+                    if approval.get("missing_env_vars"):
+                        print(f"[WARNING] Unset env var(s): {', '.join(approval['missing_env_vars'])}")
                     print(approval["code"])
                     choice = input(f"Approve '{name}'? [y/N]: ").strip().lower()
                     if choice == "y":
