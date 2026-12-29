@@ -184,6 +184,35 @@ class TestMemoryStore(unittest.TestCase):
         self.assertGreaterEqual(len(res["message_matches"]), 1)
         self.assertEqual(len(res["summary_matches"]), 1)
 
+    def test_semantic_embeddings_and_hybrid_search(self) -> None:
+        m1 = self.mem.add_message("user", "Loved the ramen spot downtown.", source="telegram")
+        m2 = self.mem.add_message("user", "Need to renew my car registration.", source="telegram")
+        # Orthogonal unit vectors: query matches ramen (m1), NOT registration (m2)
+        self.mem.save_embedding("message", m1, [1.0, 0.0, 0.0], "gemini-embedding-2")
+        self.mem.save_embedding("message", m2, [0.0, 1.0, 0.0], "gemini-embedding-2")
+        self.assertEqual(self.mem.count_embeddings(), 2)
+
+        # FTS5 keyword miss ("restaurant") is caught semantically!
+        sem_hits = self.mem.search_semantic_messages([0.95, 0.05, 0.0], limit=5, min_score=0.5)
+        self.assertEqual(len(sem_hits), 1)
+        self.assertEqual(sem_hits[0]["id"], m1)
+        self.assertIn("ramen", sem_hits[0]["content"])
+
+        # Hybrid search merges semantic match even when FTS5 returns nothing
+        settings = Settings(base_dir=Path(self.tmp.name), db_path=self.db_path, gemini_api_key="dummy")
+        pm = PluginManager(
+            base_dir=Path(self.tmp.name),
+            plugins_dir=Path(self.tmp.name) / "plugins",
+            staging_dir=Path(self.tmp.name) / "plugins_staging",
+            disabled_dir=Path(self.tmp.name) / "plugins_disabled",
+            memory=self.mem,
+        )
+        mcp = MCPClientManager(Path(self.tmp.name) / "mcp_config.json")
+        brain = TheoBrain(settings, self.mem, pm, mcp, client=MagicMock(spec=genai.Client))
+        with patch.object(brain, "embed_text", return_value=([0.98, 0.02, 0.0], "gemini-embedding-2")):
+            hybrid = asyncio.run(brain._hybrid_search_history("restaurant"))
+        self.assertEqual([m["id"] for m in hybrid["message_matches"]], [m1])
+
 
 class TestPluginManager(unittest.TestCase):
     def setUp(self) -> None:
@@ -608,16 +637,35 @@ if __name__ == "__main__":
                     "snippet": "Clear and 42F.",
                 }
             ]
-            with patch.object(TheoBrain, "_ddg_lite_search", return_value=fake_ddg):
+            with (
+                patch("src.brain.ddg_instant_answer", return_value="Minneapolis is the largest city in Minnesota."),
+                patch.object(TheoBrain, "_ddg_lite_search", return_value=fake_ddg),
+            ):
                 fb1 = asyncio.run(brain.web_search("Minneapolis weather"))
                 fb2 = asyncio.run(brain.web_search("St Paul weather"))
 
             self.assertEqual(grounding_calls["n"], 1)  # cooled down on second call
+            self.assertIn("Instant answer: Minneapolis is the largest city", fb1)
             self.assertIn("Minneapolis Weather (https://weather.example/mpls)", fb1)
             self.assertIn("Clear and 42F.", fb2)
 
-            # 3. Verify DuckDuckGo Lite HTML parser
+            # 3. Verify DuckDuckGo Lite HTML parser, redirect decoding, text extraction & SSRF guard
             from src.brain import _DDGLiteParser
+            from src.web_tools import _clean_ddg_url, extract_html_text, validate_public_url
+
+            self.assertEqual(
+                _clean_ddg_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs"),
+                "https://example.com/docs",
+            )
+            cleaned_text = extract_html_text(
+                "<html><head><style>body{color:red}</style></head><body><script>evil()</script><h1>Docs</h1><p>Hello world.</p></body></html>"
+            )
+            self.assertEqual(cleaned_text, "Docs\nHello world.")
+            self.assertIsNotNone(validate_public_url("file:///etc/passwd"))
+            self.assertIsNotNone(validate_public_url("http://localhost:8080/"))
+            self.assertIsNotNone(validate_public_url("http://127.0.0.1/secret"))
+            self.assertIsNotNone(validate_public_url("http://192.168.1.1/admin"))
+            self.assertIsNotNone(validate_public_url("http://169.254.169.254/latest/meta-data"))
 
             sample_html = (
                 '<table><tr><td><a class="result-link" href="https://example.com/a">Title A</a></td></tr>'
@@ -779,12 +827,13 @@ if __name__ == "__main__":
             self.assertIn(types.Modality.AUDIO, live_cfg.response_modalities)
             self.assertEqual(len(live_cfg.tools[0].function_declarations), len(decls))
 
-            # 4. Voice Live web UI serves cleanly
+            # 4. Voice Live web UI serves cleanly (with typed input bar)
             app = create_voice_app(brain)
             client = TestClient(app)
             resp = client.get("/")
             self.assertEqual(resp.status_code, 200)
             self.assertIn("Start Live Call", resp.text)
+            self.assertIn('id="textForm"', resp.text)
 
     def test_brain_auto_summarizes_and_injects_summaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

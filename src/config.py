@@ -64,13 +64,24 @@ class Settings:
     gemini_fallback_models: tuple[str, ...] = field(
         default_factory=lambda: _parse_csv(
             os.getenv("GEMINI_FALLBACK_MODELS"),
-            default=("gemini-3.1-flash-lite",),
+            default=(
+                "gemini-3.1-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gemma-4-31b-it",
+                "gemma-4-26b-a4b-it",
+            ),
         )
     )
     gemini_strong_models: tuple[str, ...] = field(
         default_factory=lambda: _parse_csv(
             os.getenv("GEMINI_STRONG_MODELS"),
             default=("gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"),
+        )
+    )
+    gemini_embedding_models: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_EMBEDDING_MODELS"),
+            default=("gemini-embedding-2", "gemini-embedding-001"),
         )
     )
     gemini_transcribe_models: tuple[str, ...] = field(

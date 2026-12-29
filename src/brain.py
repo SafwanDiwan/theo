@@ -10,11 +10,9 @@ import time
 import wave
 from dataclasses import dataclass, field
 from datetime import datetime
-from html.parser import HTMLParser
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-import httpx
 from google import genai
 from google.genai import types
 
@@ -23,49 +21,14 @@ from src.mcp_client import MCPClientManager
 from src.memory import MemoryStore
 from src.plugin_manager import PluginManager
 from src.tools import CoreTools
+from src.web_tools import (
+    DDGLiteParser as _DDGLiteParser,
+    ddg_instant_answer,
+    ddg_lite_search,
+    fetch_public_url,
+)
 
 logger = logging.getLogger(__name__)
-
-
-class _DDGLiteParser(HTMLParser):
-    """Minimal stdlib HTML parser for DuckDuckGo Lite search results."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.results: list[dict[str, str]] = []
-        self._in_link = False
-        self._in_snippet = False
-        self._cur_url = ""
-        self._cur_title: list[str] = []
-        self._cur_snippet: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        d = dict(attrs)
-        cls = d.get("class") or ""
-        if tag == "a" and "result-link" in cls:
-            self._in_link = True
-            self._cur_url = d.get("href") or ""
-            self._cur_title = []
-        elif tag == "td" and "result-snippet" in cls:
-            self._in_snippet = True
-            self._cur_snippet = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "a" and self._in_link:
-            self._in_link = False
-            title = " ".join("".join(self._cur_title).split())
-            if title and self._cur_url:
-                self.results.append({"title": title, "url": self._cur_url, "snippet": ""})
-        elif tag == "td" and self._in_snippet:
-            self._in_snippet = False
-            if self.results:
-                self.results[-1]["snippet"] = " ".join("".join(self._cur_snippet).split())
-
-    def handle_data(self, data: str) -> None:
-        if self._in_link:
-            self._cur_title.append(data)
-        elif self._in_snippet:
-            self._cur_snippet.append(data)
 
 
 @dataclass
@@ -95,6 +58,7 @@ class TheoBrain:
         self._client = client
         self._beta_client: genai.Client | None = None
         self._grounding_cooldown_until: float = 0.0
+        self._embed_cooldown_until: float = 0.0
 
     @property
     def client(self) -> genai.Client:
@@ -178,12 +142,20 @@ class TheoBrain:
         declarations: list[types.FunctionDeclaration] = []
         core_dispatch: dict[str, Callable[..., Any]] = {}
 
-        for fn in [*self.core_tools.get_tool_functions(), self.web_search, self.ask_strong_model]:
+        for fn in [
+            *self.core_tools.get_tool_functions(),
+            self.web_search,
+            self.fetch_url,
+            self.ask_strong_model,
+        ]:
             decl = types.FunctionDeclaration.from_callable(
                 client=self.client, callable=fn, use_json_schema=True
             )
             declarations.append(decl)
             core_dispatch[decl.name] = fn
+
+        # Override core search_history with hybrid FTS5 + semantic embedding search
+        core_dispatch["search_history"] = self._hybrid_search_history
 
         for fn in self.plugin_manager.get_tool_functions():
             try:
@@ -419,27 +391,93 @@ class TheoBrain:
             wf.writeframes(pcm_bytes)
         return buf.getvalue()
 
+    async def embed_text(self, text: str) -> tuple[list[float], str] | None:
+        """Compute an embedding vector via free-tier Gemini embedding models."""
+        cleaned = (text or "").strip()
+        if not cleaned or not self.settings.gemini_embedding_models:
+            return None
+        now = time.monotonic()
+        if now < self._embed_cooldown_until:
+            return None
+        for model_name in self.settings.gemini_embedding_models:
+            try:
+                resp = await asyncio.wait_for(
+                    self.client.aio.models.embed_content(model=model_name, contents=cleaned[:4000]),
+                    timeout=4.0,
+                )
+                embeddings = getattr(resp, "embeddings", None) or []
+                if embeddings and getattr(embeddings[0], "values", None):
+                    return list(embeddings[0].values), model_name
+            except Exception as exc:
+                msg_upper = str(exc).upper()
+                if "429" in msg_upper or "RESOURCE_EXHAUSTED" in msg_upper:
+                    continue
+                logger.warning("Embedding error on '%s': %s", model_name, exc)
+                return None
+        # Cool down 10 minutes if every embedding model hit quota
+        self._embed_cooldown_until = now + 600.0
+        return None
+
+    async def _index_message_embedding(self, message_id: int, content: str) -> None:
+        if len(content.strip()) < 8:
+            return
+        res = await self.embed_text(content)
+        if res is not None:
+            vec, model_name = res
+            await asyncio.to_thread(self.memory.save_embedding, "message", message_id, vec, model_name)
+
+    async def _hybrid_search_history(
+        self,
+        query: str,
+        limit: int = 15,
+        days: int | None = None,
+    ) -> dict[str, Any]:
+        """Combine SQLite FTS5 keyword search with free Gemini semantic vector search."""
+        fts_matches = await asyncio.to_thread(self.memory.search_messages, query, limit, days)
+        summaries = await asyncio.to_thread(self.memory.search_summaries, query, 5)
+
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for row in fts_matches:
+            merged.append(row)
+            seen_ids.add(int(row["id"]))
+
+        emb = await self.embed_text(query)
+        if emb is not None:
+            query_vec, _ = emb
+            semantic_matches = await asyncio.to_thread(
+                self.memory.search_semantic_messages, query_vec, min(limit, 10), 0.35, days
+            )
+            for row in semantic_matches:
+                rid = int(row["id"])
+                if rid not in seen_ids:
+                    merged.append(row)
+                    seen_ids.add(rid)
+
+        return {
+            "query": query,
+            "message_matches": merged[: min(int(limit), 50)],
+            "summary_matches": summaries,
+        }
+
     @staticmethod
-    def _ddg_lite_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
-        resp = httpx.post(
-            "https://lite.duckduckgo.com/lite/",
-            data={"q": query},
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=10.0,
-            follow_redirects=True,
-        )
-        resp.raise_for_status()
-        parser = _DDGLiteParser()
-        parser.feed(resp.text)
-        return parser.results[:max_results]
+    def _ddg_lite_search(query: str, max_results: int = 8) -> list[dict[str, str]]:
+        return ddg_lite_search(query, max_results=max_results)
+
+    async def fetch_url(self, url: str) -> str:
+        """Fetch and read the clean text of a public webpage, article, or API documentation URL.
+
+        Args:
+            url: Full http:// or https:// URL (local/private network addresses are blocked).
+        """
+        return await asyncio.to_thread(fetch_public_url, url)
 
     async def web_search(self, query: str) -> str:
         """Search the web for current information.
 
         Uses Gemini Google Search grounding when quota is available and automatically
-        falls back to keyless DuckDuckGo Lite search if grounding hits a free-tier 429.
-        After answering, follow the Capability-Gap Advisor approach if a dedicated API
-        plugin would be significantly better.
+        falls back to keyless DuckDuckGo Instant Answer + DuckDuckGo Lite/HTML search.
+        Use `fetch_url` afterward to read full pages or API documentation.
 
         Args:
             query: The search query string.
@@ -475,24 +513,40 @@ class TheoBrain:
                     # cool down for 30 minutes so searches stay fast via fallback.
                     self._grounding_cooldown_until = now + 1800.0
                     logger.info(
-                        "Gemini Google Search grounding quota hit (429); switching to DuckDuckGo Lite fallback for 30m."
+                        "Gemini Google Search grounding quota hit (429); switching to DuckDuckGo fallback for 30m."
                     )
                 else:
-                    logger.warning("Gemini Google Search grounding failed (%s); falling back to DuckDuckGo Lite.", exc)
+                    logger.warning("Gemini Google Search grounding failed (%s); falling back to DuckDuckGo.", exc)
 
+        instant_task = asyncio.to_thread(ddg_instant_answer, cleaned)
+        search_task = asyncio.to_thread(self._ddg_lite_search, cleaned, 8)
+        instant: str | None = None
+        results: list[dict[str, str]] = []
         try:
-            results = await asyncio.to_thread(self._ddg_lite_search, cleaned, 5)
+            instant_res, search_res = await asyncio.gather(instant_task, search_task, return_exceptions=True)
+            if isinstance(instant_res, str):
+                instant = instant_res
+            if isinstance(search_res, list):
+                results = search_res
+            elif isinstance(search_res, Exception):
+                logger.warning("DuckDuckGo fallback search failed: %s", search_res)
+                if not instant:
+                    return f"Web search unavailable ({type(search_res).__name__}: {search_res})."
         except Exception as exc:
-            logger.warning("DuckDuckGo Lite fallback search failed: %s", exc)
+            logger.warning("Web search fallback failed: %s", exc)
             return f"Web search unavailable ({type(exc).__name__}: {exc})."
 
-        if not results:
+        if not instant and not results:
             return f"No web results found for '{cleaned}'."
 
-        lines = [f"Web search results for '{cleaned}':"]
-        for idx, item in enumerate(results, 1):
-            snippet = f" — {item['snippet']}" if item["snippet"] else ""
-            lines.append(f"{idx}. {item['title']} ({item['url']}){snippet}")
+        lines: list[str] = []
+        if instant:
+            lines.append(f"Instant answer: {instant}")
+        if results:
+            lines.append(f"Web search results for '{cleaned}':")
+            for idx, item in enumerate(results, 1):
+                snippet = f" — {item['snippet']}" if item["snippet"] else ""
+                lines.append(f"{idx}. {item['title']} ({item['url']}){snippet}")
         return "\n".join(lines)
 
     @staticmethod
@@ -589,7 +643,7 @@ class TheoBrain:
             stored_text = text.strip()
             role = "user"
 
-        self.memory.add_message(role=role, content=stored_text, source=source)
+        user_msg_id = self.memory.add_message(role=role, content=stored_text, source=source)
 
         history = self.memory.get_recent_messages(limit=self.settings.history_limit)
         contents = self._build_history_contents(history)
@@ -652,8 +706,18 @@ class TheoBrain:
         if not final_reply:
             final_reply = "Done."
 
-        self.memory.add_message(role="model", content=final_reply, source=source)
+        model_msg_id = self.memory.add_message(role="model", content=final_reply, source=source)
         pending_approvals = self.core_tools.pop_pending_approvals()
+
+        # Index message embeddings opportunistically for semantic memory recall (free 2K RPD)
+        try:
+            await asyncio.gather(
+                self._index_message_embedding(user_msg_id, stored_text),
+                self._index_message_embedding(model_msg_id, final_reply),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
 
         if self.settings.enable_auto_summary:
             await self.maybe_summarize_older_messages()

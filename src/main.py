@@ -262,6 +262,7 @@ class TheoApp:
         rules_count = len(self.memory.get_active_rules(prune=True))
         msgs_count = self.memory.count_messages()
         summaries_count = self.memory.count_summaries()
+        embeds_count = self.memory.count_embeddings()
         fts_label = "on" if self.memory.fts_enabled else "off"
         plugins_count = len(self.plugin_manager.list_active_plugins())
         mcp = self.mcp_client.list_status()
@@ -271,7 +272,7 @@ class TheoApp:
             f"Theodore (Theo) Status\n"
             f"• Model: {self.settings.gemini_model} (+{fallback_count} fallback, {strong_count} strong)\n"
             f"• DB: {self.settings.db_path.name} (journal={self.memory.get_journal_mode()}, fts5={fts_label})\n"
-            f"• Memory: {facts_count} facts | {msgs_count} messages | {summaries_count} summaries\n"
+            f"• Memory: {facts_count} facts | {msgs_count} messages | {summaries_count} summaries | {embeds_count} embeddings\n"
             f"• Active rules: {rules_count} | Active plugins: {plugins_count}\n"
             f"• MCP servers: {len(mcp['connected_servers'])} | MCP tools: {len(mcp['tools'])}"
         )

@@ -116,9 +116,11 @@ journalctl -u theo -f
 - `/voice_reply [on|off]` — toggle spoken audio replies on Telegram (uses Gemini TTS quota; off by default).
 - `/status` — Show model, DB journal mode, memory counts, and MCP status.
 
-**Voice support:**
+**Voice & free-tier upgrades:**
 - **Telegram voice notes** work automatically — send any voice memo and Theo transcribes it via `GEMINI_TRANSCRIBE_MODELS` (`gemini-transcribe-1` → `gemini-3.5-transcribe` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`), echoes what it heard, and replies normally. Toggle `/voice_reply on` for spoken replies back.
-- **Gemini Live real-time voice** (`./start.sh --voice`) opens a local browser call UI at `http://127.0.0.1:8765` backed by `GEMINI_LIVE_MODELS` (`gemini-4-live` → `gemini-3.8-live` → `gemini-2.5-flash-native-audio-latest`) with barge-in interruption, live transcripts saved to SQLite memory, and full access to Theo's tools. Set `THEO_VOICE_HOST` to your Tailscale IP to use it from your phone.
+- **Gemini Live real-time voice** (`./start.sh --voice`) opens a local browser call UI at `http://127.0.0.1:8765` backed by `GEMINI_LIVE_MODELS` (`gemini-4-live` → `gemini-3.8-live` → `gemini-2.5-flash-native-audio-latest`) with barge-in interruption, typed chat input, live transcripts saved to SQLite memory, and full access to Theo's tools. Set `THEO_VOICE_HOST` to your Tailscale IP to use it from your phone.
+- **Max free model pools:** Everyday chat fails over automatically (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-2.5-flash-lite` → `gemma-4-31b-it` → `gemma-4-26b-a4b-it`), heavy coding escalates via `ask_strong_model` (`gemini-4-hydrogen` → `gemini-helium` → `gemini-3.8-flash` → `gemini-3.6-flash`), and memory search combines SQLite FTS5 with free semantic embeddings (`gemini-embedding-2` → `gemini-embedding-001`).
+- **Free web toolkit:** `web_search` combines Google Search grounding (when available) with keyless DuckDuckGo Instant Answer + DuckDuckGo Lite/HTML (up to 8 results), and `fetch_url` safely reads full public webpages/API docs with SSRF protection.
 
 **Automation events (optional):**
 Any shortcut or webhook (e.g., iOS Shortcuts) can send `[AUTOMATION] <event>` to your Telegram bot — or just normal natural language. Theo routes it through Gemini with your active rules so nothing is hardcoded.

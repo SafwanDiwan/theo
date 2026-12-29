@@ -131,7 +131,11 @@ VOICE_UI_HTML = """<!doctype html>
       <span id="modelBadge" class="pill"></span>
     </div>
     <div id="log" class="log"></div>
-    <p class="hint">Uses your browser microphone over a local WebSocket to Gemini Live. You can interrupt Theo mid-sentence.</p>
+    <form id="textForm" class="controls">
+      <input id="textInput" type="text" placeholder="Or type a message / paste a URL or code…" style="flex:1;padding:11px 14px;border-radius:10px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:0.94rem;" />
+      <button id="sendBtn" type="submit" disabled>Send</button>
+    </form>
+    <p class="hint">Uses your browser microphone (or typed messages) over a local WebSocket to Gemini Live. You can interrupt Theo mid-sentence.</p>
   </main>
   <script>
     const statusEl = document.getElementById("status");
@@ -139,6 +143,9 @@ VOICE_UI_HTML = """<!doctype html>
     const muteBtn = document.getElementById("muteBtn");
     const modelBadge = document.getElementById("modelBadge");
     const logEl = document.getElementById("log");
+    const textForm = document.getElementById("textForm");
+    const textInput = document.getElementById("textInput");
+    const sendBtn = document.getElementById("sendBtn");
 
     let ws = null;
     let micCtx = null;
@@ -246,6 +253,7 @@ VOICE_UI_HTML = """<!doctype html>
             toggleBtn.className = "stop";
             toggleBtn.disabled = false;
             muteBtn.disabled = false;
+            sendBtn.disabled = false;
           } else if (msg.type === "user_transcript") {
             appendEntry("user", "You", msg.text, true);
           } else if (msg.type === "model_transcript") {
@@ -290,6 +298,7 @@ VOICE_UI_HTML = """<!doctype html>
       muted = false;
       muteBtn.textContent = "Mute Mic";
       muteBtn.disabled = true;
+      sendBtn.disabled = true;
       toggleBtn.textContent = "Start Live Call";
       toggleBtn.className = "primary";
       toggleBtn.disabled = false;
@@ -301,6 +310,14 @@ VOICE_UI_HTML = """<!doctype html>
     muteBtn.addEventListener("click", () => {
       muted = !muted;
       muteBtn.textContent = muted ? "Unmute Mic" : "Mute Mic";
+    });
+    textForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = textInput.value.trim();
+      if (!val || !ws || ws.readyState !== WebSocket.OPEN) return;
+      appendEntry("user", "You", val, false);
+      ws.send(JSON.stringify({ type: "text", text: val }));
+      textInput.value = "";
     });
   </script>
 </body>

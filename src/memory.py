@@ -7,8 +7,10 @@ headless battery-less hardware.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sqlite3
+import struct
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,6 +89,16 @@ class MemoryStore:
                     period_end DATETIME NOT NULL,
                     summary TEXT NOT NULL,
                     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS embeddings (
+                    kind TEXT NOT NULL,
+                    item_id INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    dims INTEGER NOT NULL,
+                    vector BLOB NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (kind, item_id)
                 );
                 """
             )
@@ -373,6 +385,113 @@ class MemoryStore:
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
+    # Semantic vector embeddings (stdlib struct + math, zero numpy)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _pack_vector(values: list[float]) -> bytes:
+        return struct.pack(f"<{len(values)}f", *values)
+
+    @staticmethod
+    def _unpack_vector(blob: bytes, dims: int) -> tuple[float, ...]:
+        return struct.unpack(f"<{dims}f", blob)
+
+    @staticmethod
+    def _cosine_similarity(a: tuple[float, ...] | list[float], b: tuple[float, ...] | list[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        if na == 0.0 or nb == 0.0:
+            return 0.0
+        return dot / (na * nb)
+
+    def save_embedding(self, kind: str, item_id: int, vector: list[float], model: str) -> None:
+        if not vector:
+            return
+        norm_kind = kind.strip().lower()
+        blob = self._pack_vector(vector)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO embeddings (kind, item_id, model, dims, vector, created_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(kind, item_id) DO UPDATE SET
+                    model = excluded.model,
+                    dims = excluded.dims,
+                    vector = excluded.vector,
+                    created_at = CURRENT_TIMESTAMP
+                """,
+                (norm_kind, int(item_id), model, len(vector), blob),
+            )
+
+    def count_embeddings(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()
+            return int(row[0]) if row else 0
+
+    def search_semantic_messages(
+        self,
+        query_vector: list[float],
+        limit: int = 10,
+        min_score: float = 0.35,
+        days: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not query_vector or limit <= 0:
+            return []
+        dims = len(query_vector)
+        cutoff: str | None = None
+        if days is not None and days > 0:
+            cutoff_dt = datetime.now(timezone.utc) - timedelta(days=int(days))
+            cutoff = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        with self._connect() as conn:
+            if cutoff:
+                rows = conn.execute(
+                    """
+                    SELECT m.id, m.role, m.content, m.source, m.timestamp, e.dims, e.vector
+                    FROM embeddings e
+                    JOIN messages m ON m.id = e.item_id
+                    WHERE e.kind = 'message' AND e.dims = ? AND m.timestamp >= ?
+                    """,
+                    (dims, cutoff),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT m.id, m.role, m.content, m.source, m.timestamp, e.dims, e.vector
+                    FROM embeddings e
+                    JOIN messages m ON m.id = e.item_id
+                    WHERE e.kind = 'message' AND e.dims = ?
+                    """,
+                    (dims,),
+                ).fetchall()
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            vec = self._unpack_vector(row["vector"], row["dims"])
+            score = self._cosine_similarity(query_vector, vec)
+            if score >= min_score:
+                scored.append(
+                    (
+                        score,
+                        {
+                            "id": row["id"],
+                            "role": row["role"],
+                            "content": row["content"],
+                            "source": row["source"],
+                            "timestamp": row["timestamp"],
+                            "score": round(score, 3),
+                        },
+                    )
+                )
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[:limit]]
+
+    def get_fact_id_by_text(self, fact: str) -> int | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT id FROM facts WHERE fact = ?", (fact.strip(),)).fetchone()
+            return int(row[0]) if row else None
+
+    # ------------------------------------------------------------------
     # Facts (long-term user preferences & context)
     # ------------------------------------------------------------------
     def save_fact(self, fact: str) -> bool:
@@ -408,6 +527,8 @@ class MemoryStore:
             ids = [row["id"] for row in rows]
             placeholders = ",".join("?" for _ in ids)
             conn.execute(f"DELETE FROM facts WHERE id IN ({placeholders})", ids)
+            for fid in ids:
+                conn.execute("DELETE FROM embeddings WHERE kind = 'fact' AND item_id = ?", (fid,))
             return [str(row["fact"]) for row in rows]
 
     # ------------------------------------------------------------------
