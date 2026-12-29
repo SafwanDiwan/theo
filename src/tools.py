@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from src.config import Settings
 from src.memory import MemoryStore
 from src.plugin_manager import PluginManager
+from src.scheduler import validate_cron_expr
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,9 @@ class CoreTools:
             self.save_rule,
             self.list_rules,
             self.delete_rule,
+            self.schedule_task,
+            self.list_schedules,
+            self.cancel_schedule,
             self.record_tool_suggestion,
             self.draft_plugin,
         ]
@@ -131,6 +137,72 @@ class CoreTools:
         return f"Deleted {len(removed)} rule(s): {desc}"
 
     # ------------------------------------------------------------------
+    # Scheduled reminders & recurring proactive check-ins
+    # ------------------------------------------------------------------
+    def schedule_task(
+        self,
+        prompt: str,
+        delay_minutes: float | None = None,
+        run_at_iso: str | None = None,
+        cron_expr: str | None = None,
+        mode: str = "notify",
+    ) -> str:
+        """Schedule a persistent one-shot reminder or recurring cron check-in.
+
+        Args:
+            prompt: Reminder text (mode='notify') or instruction for Theo to run (mode='agent').
+            delay_minutes: One-shot delay from now in minutes (e.g., 30).
+            run_at_iso: One-shot ISO timestamp (e.g., '2026-12-29T17:00:00'; naive uses configured/local TZ).
+            cron_expr: Recurring 5-field cron expression in local time (e.g., '0 8 * * *' for daily 8 AM).
+            mode: 'notify' sends prompt directly (0 quota); 'agent' runs Theo with tools when triggered.
+        """
+        run_at_utc: str | None = None
+        if cron_expr:
+            err = validate_cron_expr(cron_expr)
+            if err:
+                return f"Could not schedule: {err}"
+        elif delay_minutes is not None:
+            if delay_minutes <= 0:
+                return "Could not schedule: delay_minutes must be positive."
+            target = datetime.now(timezone.utc) + timedelta(minutes=float(delay_minutes))
+            run_at_utc = target.strftime("%Y-%m-%d %H:%M:%S")
+        elif run_at_iso:
+            try:
+                parsed = datetime.fromisoformat(run_at_iso.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    tz = ZoneInfo(self.settings.timezone) if self.settings.timezone else datetime.now().astimezone().tzinfo
+                    parsed = parsed.replace(tzinfo=tz)
+                run_at_utc = parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception as exc:
+                return f"Could not parse run_at_iso '{run_at_iso}': {exc}"
+        else:
+            return "Could not schedule: provide delay_minutes, run_at_iso, or cron_expr."
+
+        try:
+            sched = self.memory.save_schedule(prompt, run_at=run_at_utc, cron_expr=cron_expr, mode=mode)
+        except ValueError as exc:
+            return f"Could not schedule: {exc}"
+
+        when = f"cron '{sched['cron_expr']}'" if sched["cron_expr"] else f"{sched['run_at']} UTC"
+        return f"Scheduled #{sched['id']} ({sched['mode']}) for {when}: {sched['prompt']}"
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        """List all active scheduled reminders and recurring check-ins."""
+        return self.memory.get_active_schedules()
+
+    def cancel_schedule(self, schedule_id_or_keyword: str) -> str:
+        """Cancel an active reminder or recurring schedule by ID or keyword match.
+
+        Args:
+            schedule_id_or_keyword: Numeric schedule ID (e.g., '2') or keyword match.
+        """
+        removed = self.memory.delete_schedule(schedule_id_or_keyword)
+        if not removed:
+            return f"No active schedule matched '{schedule_id_or_keyword}'."
+        desc = "; ".join(f"#{r['id']} ({r['prompt']})" for r in removed)
+        return f"Cancelled {len(removed)} schedule(s): {desc}"
+
+    # ------------------------------------------------------------------
     # Capability-gap advisor & plugin drafting
     # ------------------------------------------------------------------
     def record_tool_suggestion(
@@ -187,6 +259,15 @@ class CoreTools:
             errors_text = "; ".join(result["errors"])
             return (
                 f"Plugin '{plugin_name}' failed AST/contract validation and was NOT staged. "
+                f"Fix these issues and retry: {errors_text}"
+            )
+
+        check = self.plugin_manager.dry_check_plugin(plugin_name)
+        if not check["ok"]:
+            self.plugin_manager.reject_plugin(plugin_name)
+            errors_text = "; ".join(check["errors"])
+            return (
+                f"Plugin '{plugin_name}' failed dry-check and was NOT staged. "
                 f"Fix these issues and retry: {errors_text}"
             )
 

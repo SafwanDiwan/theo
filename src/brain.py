@@ -632,6 +632,7 @@ class TheoBrain:
         source: str = "telegram",
         is_automation_event: bool = False,
         on_status: Callable[[str], Any] | None = None,
+        media_parts: list[types.Part] | None = None,
     ) -> TurnResult:
         if is_automation_event:
             stored_text = (
@@ -643,10 +644,13 @@ class TheoBrain:
             stored_text = text.strip()
             role = "user"
 
-        user_msg_id = self.memory.add_message(role=role, content=stored_text, source=source)
+        db_text = f"[Image attached] {stored_text}" if media_parts else stored_text
+        user_msg_id = self.memory.add_message(role=role, content=db_text, source=source)
 
         history = self.memory.get_recent_messages(limit=self.settings.history_limit)
         contents = self._build_history_contents(history)
+        if media_parts and contents and contents[-1].role == "user":
+            contents[-1].parts.extend(media_parts)
         system_instruction = self.build_system_instruction()
         declarations, core_dispatch = self._build_unified_tools()
 

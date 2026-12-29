@@ -11,13 +11,15 @@ Every Live call shares Theo's SQLite memory, rules, plugins, MCP tools,
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from google.genai import types
 from starlette.applications import Starlette
-from starlette.responses import HTMLResponse
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -116,6 +118,28 @@ VOICE_UI_HTML = """<!doctype html>
     .entry.model strong { color: #86efac; }
     .entry.tool { color: var(--muted); font-size: 0.84rem; }
     .entry.error { color: #fca5a5; }
+    .plugin-card {
+      border: 1px solid #334155;
+      background: #0b1220;
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .plugin-card pre {
+      margin: 0;
+      max-height: 220px;
+      overflow: auto;
+      padding: 8px;
+      background: #06090f;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      color: #cbd5e1;
+    }
+    .plugin-warn { color: #fbbf24; font-size: 0.82rem; }
+    .plugin-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .plugin-actions button { padding: 7px 12px; font-size: 0.82rem; }
     .hint { color: var(--muted); font-size: 0.83rem; margin: 0; }
   </style>
 </head>
@@ -179,6 +203,71 @@ VOICE_UI_HTML = """<!doctype html>
       logEl.appendChild(div);
       logEl.scrollTop = logEl.scrollHeight;
       currentLine = merge ? { role, node: div } : { role: null, node: null };
+    }
+
+    function renderPluginCard(approval) {
+      const card = document.createElement("div");
+      card.className = "plugin-card";
+      const title = document.createElement("div");
+      const b = document.createElement("strong");
+      b.textContent = "Plugin Draft: " + approval.plugin_name;
+      title.appendChild(b);
+      card.appendChild(title);
+      if (approval.summary) {
+        const s = document.createElement("div");
+        s.textContent = approval.summary;
+        card.appendChild(s);
+      }
+      if (approval.missing_deps && approval.missing_deps.length) {
+        const w = document.createElement("div");
+        w.className = "plugin-warn";
+        w.textContent = "Missing package(s): " + approval.missing_deps.join(", ");
+        card.appendChild(w);
+      }
+      if (approval.missing_env_vars && approval.missing_env_vars.length) {
+        const w = document.createElement("div");
+        w.className = "plugin-warn";
+        w.textContent = "Unset env var(s): " + approval.missing_env_vars.join(", ");
+        card.appendChild(w);
+      }
+      const pre = document.createElement("pre");
+      pre.textContent = approval.code || "";
+      card.appendChild(pre);
+
+      const actions = document.createElement("div");
+      actions.className = "plugin-actions";
+      const sendDecision = (action) => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        actions.querySelectorAll("button").forEach((btn) => (btn.disabled = true));
+        ws.send(JSON.stringify({ type: "plugin_decision", action, plugin_name: approval.plugin_name }));
+      };
+      if (approval.missing_deps && approval.missing_deps.length) {
+        const instBtn = document.createElement("button");
+        instBtn.className = "primary";
+        instBtn.textContent = "Install & Approve";
+        instBtn.onclick = () => sendDecision("install_approve");
+        actions.appendChild(instBtn);
+      }
+      const okBtn = document.createElement("button");
+      okBtn.className = (approval.missing_deps && approval.missing_deps.length) ? "" : "primary";
+      okBtn.textContent = "Approve";
+      okBtn.onclick = () => sendDecision("approve");
+      const checkBtn = document.createElement("button");
+      checkBtn.textContent = "Dry-Check";
+      checkBtn.onclick = () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "plugin_decision", action: "check", plugin_name: approval.plugin_name }));
+        }
+      };
+      const rejBtn = document.createElement("button");
+      rejBtn.textContent = "Reject";
+      rejBtn.onclick = () => sendDecision("reject");
+      actions.appendChild(okBtn);
+      actions.appendChild(checkBtn);
+      actions.appendChild(rejBtn);
+      card.appendChild(actions);
+      logEl.appendChild(card);
+      logEl.scrollTop = logEl.scrollHeight;
     }
 
     function stopPlayback() {
@@ -265,6 +354,10 @@ VOICE_UI_HTML = """<!doctype html>
             currentLine = { role: null, node: null };
           } else if (msg.type === "tool") {
             appendEntry("tool", "Tool", msg.text, false);
+          } else if (msg.type === "plugin_approval") {
+            renderPluginCard(msg.approval);
+          } else if (msg.type === "plugin_status") {
+            appendEntry("tool", "Plugin", msg.text, false);
           } else if (msg.type === "error") {
             appendEntry("error", "Error", msg.text, false);
           }
@@ -409,8 +502,11 @@ async def _relay_session(
                 if raw_text:
                     try:
                         payload = json.loads(raw_text)
-                        if payload.get("type") == "text" and payload.get("text"):
+                        msg_type = payload.get("type")
+                        if msg_type == "text" and payload.get("text"):
                             await session.send_realtime_input(text=str(payload["text"]))
+                        elif msg_type == "plugin_decision":
+                            await _handle_live_plugin_decision(ws, session, brain, payload)
                     except json.JSONDecodeError:
                         await session.send_realtime_input(text=raw_text)
         except WebSocketDisconnect:
@@ -461,6 +557,8 @@ async def _relay_session(
                         )
                     )
                 await session.send_tool_response(function_responses=responses)
+                for approval in brain.core_tools.pop_pending_approvals():
+                    await ws.send_json({"type": "plugin_approval", "approval": approval})
 
     try:
         tasks = [
@@ -479,11 +577,116 @@ async def _relay_session(
         _flush_transcripts()
 
 
-def create_voice_app(brain: TheoBrain) -> Starlette:
-    """Create the Starlette app serving the Gemini Live browser voice UI."""
+async def _handle_live_plugin_decision(
+    ws: WebSocket,
+    session: Any,
+    brain: TheoBrain,
+    payload: dict[str, Any],
+) -> None:
+    action = str(payload.get("action") or "").strip().lower()
+    plugin_name = str(payload.get("plugin_name") or "").strip()
+    if not plugin_name:
+        return
+    pm = brain.plugin_manager
+    if action == "check":
+        res = await asyncio.to_thread(pm.dry_check_plugin, plugin_name)
+        status = "Dry-check passed." if res["ok"] else f"Dry-check issues: {'; '.join(res['errors'])}"
+        await ws.send_json({"type": "plugin_status", "text": f"{plugin_name}: {status}"})
+        return
+    if action == "reject":
+        res = pm.reject_plugin(plugin_name)
+        msg = f"Rejected '{plugin_name}'." if res["ok"] else f"Could not reject '{plugin_name}'."
+        await ws.send_json({"type": "plugin_status", "text": msg})
+        return
+    if action == "install_approve":
+        await ws.send_json({"type": "plugin_status", "text": f"Installing deps for '{plugin_name}'..."})
+        res = await asyncio.to_thread(pm.approve_plugin_with_deps, plugin_name)
+    elif action == "approve":
+        res = await asyncio.to_thread(pm.approve_plugin, plugin_name)
+    else:
+        await ws.send_json({"type": "plugin_status", "text": f"Unknown plugin action: {action}"})
+        return
 
-    async def index(_request: Any) -> HTMLResponse:
+    if res["ok"]:
+        await ws.send_json(
+            {
+                "type": "plugin_status",
+                "text": f"Approved & hot-loaded '{plugin_name}' (function: {res['entry_function']}).",
+            }
+        )
+    else:
+        err = res.get("error", "unknown error")
+        await ws.send_json({"type": "plugin_status", "text": f"Failed '{plugin_name}': {err}"})
+        # Feed error straight back into the live call so Theo can self-debug
+        await session.send_realtime_input(
+            text=f"[SYSTEM ERROR] Approving plugin '{plugin_name}' failed: {err}. Please diagnose and fix it."
+        )
+
+
+def _is_webhook_authorized(request: Request, secret: str) -> bool:
+    if secret:
+        auth_header = request.headers.get("authorization", "")
+        token = auth_header.removeprefix("Bearer ").strip() if auth_header.lower().startswith("bearer ") else ""
+        if not token:
+            token = request.headers.get("x-theo-secret", "").strip()
+        return bool(token) and hmac.compare_digest(token, secret)
+    # Without a configured secret, allow only loopback requests
+    client_host = request.client.host if request.client else ""
+    return client_host in ("127.0.0.1", "::1", "localhost")
+
+
+def create_voice_app(
+    brain: TheoBrain,
+    *,
+    webhook_secret: str = "",
+    notify_callback: Callable[[str], Awaitable[None]] | None = None,
+) -> Starlette:
+    """Create the Starlette app serving Gemini Live Voice UI, /event webhook, and /health."""
+
+    async def index(_request: Request) -> HTMLResponse:
         return HTMLResponse(VOICE_UI_HTML)
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "ok": True,
+                "model": brain.settings.gemini_model,
+                "active_plugins": len(brain.plugin_manager.list_active_plugins()),
+                "active_schedules": len(brain.memory.get_active_schedules()),
+            }
+        )
+
+    async def event_webhook(request: Request) -> JSONResponse:
+        if not _is_webhook_authorized(request, webhook_secret):
+            return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        event_text = str(body.get("event") or body.get("text") or "").strip()
+        if not event_text:
+            return JSONResponse({"ok": False, "error": "Missing 'event' or 'text' field"}, status_code=400)
+        source = str(body.get("source") or "webhook").strip()[:40] or "webhook"
+        notify = bool(body.get("notify", False))
+        try:
+            result = await brain.process_input(event_text, source=source, is_automation_event=True)
+        except Exception as exc:
+            logger.exception("Webhook event processing failed")
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+
+        if notify and notify_callback is not None:
+            try:
+                await notify_callback(result.reply)
+            except Exception as exc:
+                logger.warning("Failed to forward webhook reply to Telegram: %s", exc)
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "reply": result.reply,
+                "tool_calls": [tc["name"] for tc in result.tool_calls],
+            }
+        )
 
     async def ws_endpoint(ws: WebSocket) -> None:
         await _handle_live_websocket(ws, brain)
@@ -491,22 +694,50 @@ def create_voice_app(brain: TheoBrain) -> Starlette:
     return Starlette(
         routes=[
             Route("/", index),
+            Route("/health", health, methods=["GET"]),
+            Route("/event", event_webhook, methods=["POST"]),
             WebSocketRoute("/ws", ws_endpoint),
         ]
     )
 
 
-async def run_voice_server(brain: TheoBrain, host: str = "127.0.0.1", port: int = 8765) -> None:
-    """Run the local Gemini Live voice UI with uvicorn."""
+async def start_voice_server_handle(
+    brain: TheoBrain,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    webhook_secret: str = "",
+    notify_callback: Callable[[str], Awaitable[None]] | None = None,
+) -> tuple[Any, asyncio.Task[None]]:
+    """Start the Live Voice + /event server as a background task inside an existing loop."""
     import uvicorn
 
-    if host == "0.0.0.0":
+    if host == "0.0.0.0" and not webhook_secret:
         logger.warning(
-            "Voice server is bound to 0.0.0.0 (network-accessible). "
-            "Prefer Tailscale or 127.0.0.1 since the browser UI has no built-in login."
+            "Voice/webhook server is bound to 0.0.0.0 without THEO_WEBHOOK_SECRET. "
+            "Prefer Tailscale or 127.0.0.1 (and set THEO_WEBHOOK_SECRET for remote webhooks)."
         )
-    app = create_voice_app(brain)
-    config = uvicorn.Config(app, host=host, port=port, log_level="info")
+    app = create_voice_app(brain, webhook_secret=webhook_secret, notify_callback=notify_callback)
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
-    logger.info("Theo Live Voice UI running at http://%s:%d", host, port)
-    await server.serve()
+    task = asyncio.create_task(server.serve())
+    logger.info("Theo Live Voice UI + /event webhook running at http://%s:%d", host, port)
+    return server, task
+
+
+async def run_voice_server(
+    brain: TheoBrain,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    webhook_secret: str = "",
+    notify_callback: Callable[[str], Awaitable[None]] | None = None,
+) -> None:
+    """Run the local Gemini Live voice UI + /event webhook with uvicorn."""
+    _, task = await start_voice_server_handle(
+        brain,
+        host=host,
+        port=port,
+        webhook_secret=webhook_secret,
+        notify_callback=notify_callback,
+    )
+    await task

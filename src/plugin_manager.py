@@ -476,6 +476,50 @@ class PluginManager:
             "staged_path": str(py_path),
         }
 
+    def dry_check_plugin(self, plugin_name: str) -> dict[str, Any]:
+        """Run safe static checks (AST, compile, signature compatibility, deps/env) on a staged plugin."""
+        name_err = self.validate_plugin_name(plugin_name)
+        if name_err:
+            return {"ok": False, "errors": [name_err]}
+
+        staged_py, _ = self._staged_paths(plugin_name)
+        if not staged_py.exists():
+            return {"ok": False, "errors": [f"Staged plugin '{plugin_name}' not found."]}
+
+        code = staged_py.read_text(encoding="utf-8")
+        validation = self.validate_plugin_code(code, plugin_name=plugin_name)
+        errors = list(validation.errors)
+
+        # Safe bytecode syntax check (does NOT execute plugin code)
+        if not errors:
+            try:
+                compile(code, str(staged_py), "exec")
+            except SyntaxError as exc:
+                errors.append(f"Compile error at line {exc.lineno}: {exc.msg}")
+
+        # Verify no *args / **kwargs on the public entry function via AST
+        if not errors and validation.entry_function:
+            tree = ast.parse(code)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == validation.entry_function:
+                    if node.args.vararg is not None:
+                        errors.append(
+                            f"Parameter '*{node.args.vararg.arg}' is not supported in Gemini tool schemas."
+                        )
+                    if node.args.kwarg is not None:
+                        errors.append(
+                            f"Parameter '**{node.args.kwarg.arg}' is not supported in Gemini tool schemas."
+                        )
+
+        return {
+            "ok": not errors,
+            "plugin_name": plugin_name,
+            "entry_function": validation.entry_function,
+            "errors": errors,
+            "missing_deps": validation.missing_deps or [],
+            "missing_env_vars": validation.missing_env_vars or [],
+        }
+
     def list_staged_plugins(self) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for meta_path in sorted(self.staging_dir.glob("*.meta.json")):

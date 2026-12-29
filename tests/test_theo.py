@@ -213,6 +213,55 @@ class TestMemoryStore(unittest.TestCase):
             hybrid = asyncio.run(brain._hybrid_search_history("restaurant"))
         self.assertEqual([m["id"] for m in hybrid["message_matches"]], [m1])
 
+    def test_undo_helpers_and_scheduler(self) -> None:
+        from datetime import datetime, timezone
+        from src.scheduler import TheoScheduler, cron_matches, validate_cron_expr
+
+        # Undo fact, rule, and exchange
+        self.mem.save_fact("First fact")
+        self.mem.save_fact("Second fact")
+        undone_fact = self.mem.undo_last_fact()
+        self.assertEqual(undone_fact["fact"], "Second fact")
+        self.assertEqual([f["fact"] for f in self.mem.get_facts()], ["First fact"])
+
+        self.mem.save_rule("Rule A")
+        self.mem.save_rule("Rule B")
+        undone_rule = self.mem.undo_last_rule()
+        self.assertEqual(undone_rule["rule_text"], "Rule B")
+        self.assertEqual(len(self.mem.get_active_rules()), 1)
+
+        self.mem.add_message("user", "hello", source="telegram")
+        self.mem.add_message("model", "hi there", source="telegram")
+        self.assertEqual(self.mem.undo_last_exchange(), 2)
+        self.assertEqual(self.mem.count_messages(), 0)
+
+        # Cron validation & matching
+        self.assertIsNone(validate_cron_expr("0 8 * * *"))
+        self.assertIsNone(validate_cron_expr("*/15 9-17 * * 1-5"))
+        self.assertIsNotNone(validate_cron_expr("bad cron"))
+        dt = datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc)  # Tuesday
+        self.assertTrue(cron_matches("0 8 * * 2", dt))
+        self.assertFalse(cron_matches("0 9 * * 2", dt))
+
+        # One-shot + recurring firing & dedup
+        one_shot = self.mem.save_schedule("Take out trash", run_at="2026-12-29 07:59:00", mode="notify")
+        recurring = self.mem.save_schedule("Morning brief", cron_expr="0 8 * * *", mode="agent")
+
+        fired: list[int] = []
+
+        async def on_trigger(sched: dict) -> None:
+            fired.append(int(sched["id"]))
+
+        scheduler = TheoScheduler(self.mem, on_trigger=on_trigger, timezone_name="UTC")
+        t1 = asyncio.run(scheduler.tick(now_utc=dt))
+        t2 = asyncio.run(scheduler.tick(now_utc=dt))  # same minute -> must not double-fire
+        self.assertEqual(t1, [one_shot["id"], recurring["id"]])
+        self.assertEqual(t2, [])
+        self.assertEqual(fired, [one_shot["id"], recurring["id"]])
+        # One-shot disabled after firing; recurring stays enabled
+        remaining = [s["id"] for s in self.mem.get_active_schedules()]
+        self.assertEqual(remaining, [recurring["id"]])
+
 
 class TestPluginManager(unittest.TestCase):
     def setUp(self) -> None:
@@ -834,6 +883,55 @@ if __name__ == "__main__":
             self.assertEqual(resp.status_code, 200)
             self.assertIn("Start Live Call", resp.text)
             self.assertIn('id="textForm"', resp.text)
+            self.assertIn("renderPluginCard", resp.text)
+
+            # 5. /health and authenticated /event webhook work cleanly
+            notified: list[str] = []
+
+            async def fake_notify(text: str) -> None:
+                notified.append(text)
+
+            async def fake_webhook_generate(model, contents, config):
+                return SimpleNamespace(function_calls=[], candidates=[], text="Event handled!")
+
+            fake_client.aio.models.generate_content = fake_webhook_generate
+            authed_app = create_voice_app(
+                brain,
+                webhook_secret="top-secret-123",
+                notify_callback=fake_notify,
+            )
+            ac = TestClient(authed_app)
+            self.assertTrue(ac.get("/health").json()["ok"])
+            self.assertEqual(ac.post("/event", json={"event": "Arrived"}).status_code, 401)
+            ok_resp = ac.post(
+                "/event",
+                json={"event": "Door unlocked", "source": "shortcut", "notify": True},
+                headers={"Authorization": "Bearer top-secret-123"},
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json()["reply"], "Event handled!")
+            self.assertEqual(notified, ["Event handled!"])
+
+            # 6. Vision media_parts are forwarded to Gemini while SQLite stores compact text
+            seen_mime: list[str] = []
+
+            async def fake_vision_generate(model, contents, config):
+                for c in contents:
+                    for p in getattr(c, "parts", []) or []:
+                        inline = getattr(p, "inline_data", None)
+                        if inline and getattr(inline, "mime_type", None):
+                            seen_mime.append(inline.mime_type)
+                return SimpleNamespace(function_calls=[], candidates=[], text="Looks like a cat.")
+
+            fake_client.aio.models.generate_content = fake_vision_generate
+            img_part = types.Part.from_bytes(data=b"\xff\xd8\xff\xe0fakejpeg", mime_type="image/jpeg")
+            v_turn = asyncio.run(
+                brain.process_input("What is this?", source="telegram_photo", media_parts=[img_part])
+            )
+            self.assertEqual(v_turn.reply, "Looks like a cat.")
+            self.assertIn("image/jpeg", seen_mime)
+            stored_msgs = mem.get_recent_messages(limit=2)
+            self.assertTrue(any("[Image attached]" in m["content"] for m in stored_msgs))
 
     def test_brain_auto_summarizes_and_injects_summaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

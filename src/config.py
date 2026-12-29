@@ -114,6 +114,11 @@ class Settings:
     thinking_level: str = field(default_factory=lambda: os.getenv("THEO_THINKING_LEVEL", "MINIMAL").strip().upper())
     voice_host: str = field(default_factory=lambda: os.getenv("THEO_VOICE_HOST", "127.0.0.1").strip())
     voice_port: int = field(default_factory=lambda: _parse_int(os.getenv("THEO_VOICE_PORT")) or 8765)
+    enable_voice_server: bool = field(
+        default_factory=lambda: os.getenv("THEO_ENABLE_VOICE_SERVER", "true").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
+    webhook_secret: str = field(default_factory=lambda: os.getenv("THEO_WEBHOOK_SECRET", "").strip())
 
     telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_allowed_user_id: int | None = field(

@@ -112,9 +112,19 @@ journalctl -u theo -f
 - `/reload_mcp` — Reconnect and refresh tools from `mcp_config.json`.
 - `/rules` — Show active plain-English behavioral rules.
 - `/facts` — Show saved long-term facts.
+- `/memories` — Full memory dashboard (facts, rules, schedules, plugins, suggestions, latest summary).
+- `/undo` — One-tap buttons to undo the last fact, rule, or chat turn.
+- `/schedules` — List active reminders and recurring cron check-ins.
 - `/suggestions` — Show capability-gap suggestion history (`suggested` / `declined` / `installed`).
+- `/voice` — Get the local Live Voice UI, `/event` webhook, and `/health` links.
 - `/voice_reply [on|off]` — toggle spoken audio replies on Telegram (uses Gemini TTS quota; off by default).
 - `/status` — Show model, DB journal mode, memory counts, and MCP status.
+
+**Also built in:**
+- **Vision / photos on Telegram:** Send any photo, receipt, whiteboard, or screenshot (with an optional caption) and Theo analyzes it directly via Gemini.
+- **Persistent reminders & check-ins:** Tell Theo *"Remind me in 30 minutes to..."* or *"Every morning at 8am, check the weather and message me"* (stored in SQLite `schedules`, survives restarts).
+- **Single-process Live Voice + Webhook:** Running `./start.sh` starts **both** the Telegram bot and the local Gemini Live UI + `POST /event` automation webhook (`GET /health`) together. Set `THEO_WEBHOOK_SECRET` when exposing `/event` over Tailscale.
+- **In-UI plugin approvals + dry-check:** Both Telegram and the Live Voice browser UI support `Approve`, `Install & Approve`, `Dry-Check`, and `Reject` buttons.
 
 **Voice & free-tier upgrades:**
 - **Telegram voice notes** work automatically — send any voice memo and Theo transcribes it via `GEMINI_TRANSCRIBE_MODELS` (`gemini-transcribe-1` → `gemini-3.5-transcribe` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`), echoes what it heard, and replies normally. Toggle `/voice_reply on` for spoken replies back.

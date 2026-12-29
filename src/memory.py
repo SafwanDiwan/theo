@@ -100,6 +100,17 @@ class MemoryStore:
                     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (kind, item_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    prompt TEXT NOT NULL,
+                    run_at DATETIME NULL,
+                    cron_expr TEXT NULL,
+                    mode TEXT NOT NULL DEFAULT 'notify' CHECK(mode IN ('notify', 'agent')),
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at DATETIME NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
             self.fts_enabled = self._init_fts(conn)
@@ -492,6 +503,93 @@ class MemoryStore:
             return int(row[0]) if row else None
 
     # ------------------------------------------------------------------
+    # Scheduled reminders & recurring proactive check-ins
+    # ------------------------------------------------------------------
+    def save_schedule(
+        self,
+        prompt: str,
+        *,
+        run_at: str | None = None,
+        cron_expr: str | None = None,
+        mode: str = "notify",
+    ) -> dict[str, Any]:
+        cleaned = prompt.strip()
+        if not cleaned:
+            raise ValueError("Schedule prompt must not be empty.")
+        norm_mode = mode.strip().lower()
+        if norm_mode not in ("notify", "agent"):
+            raise ValueError("mode must be 'notify' or 'agent'.")
+        if not run_at and not cron_expr:
+            raise ValueError("Provide either run_at or cron_expr.")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO schedules (prompt, run_at, cron_expr, mode, enabled)
+                VALUES (?, ?, ?, ?, 1)
+                """,
+                (cleaned, run_at, cron_expr.strip() if cron_expr else None, norm_mode),
+            )
+            row = conn.execute(
+                """
+                SELECT id, prompt, run_at, cron_expr, mode, enabled, last_run_at, created_at
+                FROM schedules WHERE id = ?
+                """,
+                (cur.lastrowid,),
+            ).fetchone()
+        return dict(row)
+
+    def get_active_schedules(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, prompt, run_at, cron_expr, mode, enabled, last_run_at, created_at
+                FROM schedules
+                WHERE enabled = 1
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_schedule_ran(self, schedule_id: int, *, disable: bool = False) -> None:
+        with self._connect() as conn:
+            if disable:
+                conn.execute(
+                    "UPDATE schedules SET last_run_at = CURRENT_TIMESTAMP, enabled = 0 WHERE id = ?",
+                    (int(schedule_id),),
+                )
+            else:
+                conn.execute(
+                    "UPDATE schedules SET last_run_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (int(schedule_id),),
+                )
+
+    def delete_schedule(self, schedule_id_or_keyword: str) -> list[dict[str, Any]]:
+        cleaned = str(schedule_id_or_keyword).strip()
+        if not cleaned:
+            return []
+        with self._connect() as conn:
+            if cleaned.isdigit():
+                rows = conn.execute(
+                    "SELECT id, prompt, run_at, cron_expr, mode FROM schedules WHERE id = ? AND enabled = 1",
+                    (int(cleaned),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, prompt, run_at, cron_expr, mode
+                    FROM schedules
+                    WHERE enabled = 1 AND LOWER(prompt) LIKE LOWER(?)
+                    """,
+                    (f"%{cleaned}%",),
+                ).fetchall()
+            if not rows:
+                return []
+            ids = [row["id"] for row in rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM schedules WHERE id IN ({placeholders})", ids)
+            return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
     # Facts (long-term user preferences & context)
     # ------------------------------------------------------------------
     def save_fact(self, fact: str) -> bool:
@@ -530,6 +628,28 @@ class MemoryStore:
             for fid in ids:
                 conn.execute("DELETE FROM embeddings WHERE kind = 'fact' AND item_id = ?", (fid,))
             return [str(row["fact"]) for row in rows]
+
+    def undo_last_fact(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, fact, created_at FROM facts ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
+            conn.execute("DELETE FROM embeddings WHERE kind = 'fact' AND item_id = ?", (row["id"],))
+            return dict(row)
+
+    def delete_fact_by_id(self, fact_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, fact, created_at FROM facts WHERE id = ?", (int(fact_id),)
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
+            conn.execute("DELETE FROM embeddings WHERE kind = 'fact' AND item_id = ?", (row["id"],))
+            return dict(row)
 
     # ------------------------------------------------------------------
     # Rules (dynamic plain-English behavioral rules)
@@ -605,6 +725,43 @@ class MemoryStore:
             placeholders = ",".join("?" for _ in ids)
             conn.execute(f"DELETE FROM rules WHERE id IN ({placeholders})", ids)
             return [dict(row) for row in rows]
+
+    def undo_last_rule(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, rule_text, expires_at FROM rules ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM rules WHERE id = ?", (row["id"],))
+            return dict(row)
+
+    def undo_last_exchange(self) -> int:
+        """Delete the most recent user/model turn from messages (keeps DB consistent)."""
+        with self._connect() as conn:
+            last_model = conn.execute(
+                "SELECT id FROM messages WHERE role = 'model' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            rows_to_delete: list[int] = []
+            if last_model:
+                rows_to_delete.append(int(last_model["id"]))
+                prev_user = conn.execute(
+                    "SELECT id FROM messages WHERE id < ? AND role IN ('user', 'system_event') ORDER BY id DESC LIMIT 1",
+                    (last_model["id"],),
+                ).fetchone()
+                if prev_user:
+                    rows_to_delete.append(int(prev_user["id"]))
+            else:
+                last_any = conn.execute("SELECT id FROM messages ORDER BY id DESC LIMIT 1").fetchone()
+                if last_any:
+                    rows_to_delete.append(int(last_any["id"]))
+            if not rows_to_delete:
+                return 0
+            placeholders = ",".join("?" for _ in rows_to_delete)
+            conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", rows_to_delete)
+            for mid in rows_to_delete:
+                conn.execute("DELETE FROM embeddings WHERE kind = 'message' AND item_id = ?", (mid,))
+            return len(rows_to_delete)
 
     # ------------------------------------------------------------------
     # Tool suggestions (capability-gap advisor anti-nagging tracker)

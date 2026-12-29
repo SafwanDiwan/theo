@@ -10,6 +10,7 @@ import logging
 import sys
 from typing import Any
 
+from google.genai import types
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
@@ -26,6 +27,7 @@ from src.config import BASE_DIR, ENV_PATH, Settings, reload_env
 from src.mcp_client import MCPClientManager
 from src.memory import MemoryStore
 from src.plugin_manager import PluginManager
+from src.scheduler import TheoScheduler
 from src.setup_wizard import ensure_configured, run_setup_wizard
 from src.tools import CoreTools
 
@@ -95,6 +97,10 @@ class TheoApp:
         )
         self._turn_lock = asyncio.Lock()
         self._voice_reply_enabled = False
+        self._scheduler: TheoScheduler | None = None
+        self._voice_server: Any = None
+        self._voice_task: asyncio.Task[None] | None = None
+        self._tg_app: Application | None = None
 
     def _is_authorized(self, update: Update) -> bool:
         allowed = self.settings.telegram_allowed_user_id
@@ -103,7 +109,32 @@ class TheoApp:
             return False
         return user.id == allowed
 
+    async def _send_proactive_message(self, text: str) -> None:
+        if self._tg_app is None or self.settings.telegram_allowed_user_id is None:
+            return
+        for chunk in _chunk_text(text):
+            await self._tg_app.bot.send_message(
+                chat_id=self.settings.telegram_allowed_user_id,
+                text=chunk,
+            )
+
+    async def _on_schedule_trigger(self, sched: dict[str, Any]) -> None:
+        prompt = str(sched.get("prompt") or "").strip()
+        mode = str(sched.get("mode") or "notify").lower()
+        if not prompt:
+            return
+        if mode == "agent":
+            async with self._turn_lock:
+                result = await self.brain.process_input(
+                    f"[SCHEDULED TASK] {prompt}",
+                    source="scheduler",
+                )
+            await self._send_proactive_message(result.reply)
+        else:
+            await self._send_proactive_message(f"⏰ Reminder: {prompt}")
+
     async def post_init(self, application: Application) -> None:
+        self._tg_app = application
         loaded = self.plugin_manager.load_all_plugins()
         logger.info("Active plugins loaded: %s", loaded or "none")
         mcp_result = await self.mcp_client.connect_all()
@@ -114,7 +145,42 @@ class TheoApp:
             mcp_result["errors"],
         )
 
+        # Start persistent SQLite scheduler
+        self._scheduler = TheoScheduler(
+            memory=self.memory,
+            on_trigger=self._on_schedule_trigger,
+            timezone_name=self.settings.timezone,
+        )
+        self._scheduler.start()
+
+        # Start Live Voice UI + /event webhook in the same process
+        if self.settings.enable_voice_server:
+            try:
+                from src.voice_live import start_voice_server_handle
+
+                self._voice_server, self._voice_task = await start_voice_server_handle(
+                    self.brain,
+                    host=self.settings.voice_host,
+                    port=self.settings.voice_port,
+                    webhook_secret=self.settings.webhook_secret,
+                    notify_callback=self._send_proactive_message,
+                )
+            except Exception as exc:
+                logger.warning("Could not start embedded voice/webhook server: %s", exc)
+
     async def post_shutdown(self, application: Application) -> None:
+        if self._scheduler is not None:
+            await self._scheduler.stop()
+            self._scheduler = None
+        if self._voice_server is not None:
+            self._voice_server.should_exit = True
+        if self._voice_task is not None:
+            try:
+                await asyncio.wait_for(self._voice_task, timeout=5.0)
+            except Exception:
+                self._voice_task.cancel()
+            self._voice_task = None
+            self._voice_server = None
         await self.mcp_client.close()
         logger.info("Theo shut down cleanly.")
 
@@ -133,7 +199,11 @@ class TheoApp:
             "/reload_mcp — reconnect MCP servers from mcp_config.json\n"
             "/rules — list active behavioral rules\n"
             "/facts — list saved long-term facts\n"
+            "/memories — full memory dashboard\n"
+            "/undo — undo last fact, rule, or turn\n"
+            "/schedules — list reminders & recurring jobs\n"
             "/suggestions — list capability-gap suggestions\n"
+            "/voice — get the Live Voice UI link\n"
             "/voice_reply [on|off] — toggle spoken replies on Telegram\n"
             "/status — show runtime status"
         )
@@ -238,6 +308,96 @@ class TheoApp:
             expiry = f" (expires {r['expires_at']} UTC)" if r["expires_at"] else ""
             lines.append(f"• #{r['id']}: {r['rule_text']}{expiry}")
         await update.message.reply_text("\n".join(lines))
+
+    async def cmd_schedules(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        schedules = self.memory.get_active_schedules()
+        if not schedules:
+            await update.message.reply_text("No active reminders or scheduled tasks.")
+            return
+        lines = ["Active schedules:"]
+        for s in schedules:
+            when = f"cron '{s['cron_expr']}'" if s["cron_expr"] else f"{s['run_at']} UTC"
+            lines.append(f"• #{s['id']} [{s['mode']}] {when} — {s['prompt']}")
+        await update.message.reply_text("\n".join(lines))
+
+    async def cmd_memories(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        facts = self.memory.get_facts()
+        rules = self.memory.get_active_rules(prune=True)
+        summaries = self.memory.get_recent_summaries(limit=3)
+        suggestions = self.memory.get_tool_suggestions()
+        schedules = self.memory.get_active_schedules()
+        plugins = self.plugin_manager.list_active_plugins()
+
+        lines = [
+            "Theodore (Theo) Memory Dashboard",
+            f"Messages: {self.memory.count_messages()} | Embeddings: {self.memory.count_embeddings()} | Summaries: {self.memory.count_summaries()}",
+            f"\nFacts ({len(facts)}):",
+        ]
+        lines.extend([f"• #{f['id']}: {f['fact']}" for f in facts[:15]] or ["• (none)"])
+        if len(facts) > 15:
+            lines.append(f"• ...and {len(facts) - 15} more")
+
+        lines.append(f"\nActive rules ({len(rules)}):")
+        lines.extend([f"• #{r['id']}: {r['rule_text']}" for r in rules] or ["• (none)"])
+
+        lines.append(f"\nSchedules ({len(schedules)}):")
+        lines.extend(
+            [
+                f"• #{s['id']}: {s['prompt']} ({s['cron_expr'] or s['run_at']})"
+                for s in schedules[:10]
+            ]
+            or ["• (none)"]
+        )
+
+        lines.append(f"\nPlugins ({len(plugins)}):")
+        lines.extend([f"• {p['name']} ({p['entry_function']})" for p in plugins] or ["• (none)"])
+
+        if suggestions:
+            lines.append(f"\nTool suggestions ({len(suggestions)}):")
+            lines.extend([f"• {s['topic']} [{s['status']}]" for s in suggestions[:10]])
+
+        if summaries:
+            lines.append(f"\nLatest summary ({summaries[-1]['period_end']}):")
+            lines.append(summaries[-1]["summary"][:500])
+
+        for chunk in _chunk_text("\n".join(lines)):
+            await update.message.reply_text(chunk)
+
+    async def cmd_undo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Undo last fact", callback_data="undo:fact"),
+                    InlineKeyboardButton("Undo last rule", callback_data="undo:rule"),
+                ],
+                [
+                    InlineKeyboardButton("Undo last chat turn", callback_data="undo:exchange"),
+                ],
+            ]
+        )
+        await update.message.reply_text("What would you like to undo?", reply_markup=keyboard)
+
+    async def cmd_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        if not self.settings.enable_voice_server:
+            await update.message.reply_text(
+                "Embedded voice server is disabled (THEO_ENABLE_VOICE_SERVER=false). "
+                "Run `./start.sh --voice` to launch it separately."
+            )
+            return
+        url = f"http://{self.settings.voice_host}:{self.settings.voice_port}"
+        await update.message.reply_text(
+            f"Live Voice UI: {url}\n"
+            f"Webhook endpoint: {url}/event\n"
+            f"Health check: {url}/health"
+        )
 
     async def cmd_voice_reply(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or update.message is None:
@@ -384,6 +544,66 @@ class TheoApp:
         if self._voice_reply_enabled:
             await self._maybe_send_voice_reply(update, result.reply)
 
+    async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        caption = (update.message.caption or "").strip() or "Describe and help with what's in this image."
+        mime = "image/jpeg"
+        file_id: str | None = None
+
+        if update.message.photo:
+            file_id = update.message.photo[-1].file_id
+        elif update.message.document and (update.message.document.mime_type or "").startswith("image/"):
+            file_id = update.message.document.file_id
+            mime = update.message.document.mime_type or "image/jpeg"
+
+        if not file_id:
+            return
+
+        try:
+            tg_file = await context.bot.get_file(file_id)
+            raw_bytes = bytes(await tg_file.download_as_bytearray())
+        except Exception as exc:
+            logger.exception("Failed to download Telegram photo")
+            await update.message.reply_text(f"Couldn't download that image: {type(exc).__name__}: {exc}")
+            return
+
+        media_parts = [types.Part.from_bytes(data=raw_bytes, mime_type=mime)]
+
+        async def _typing_pulse() -> None:
+            try:
+                while True:
+                    await context.bot.send_chat_action(
+                        chat_id=update.effective_chat.id, action=ChatAction.TYPING
+                    )
+                    await asyncio.sleep(4.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        pulse_task = asyncio.create_task(_typing_pulse())
+        async with self._turn_lock:
+            try:
+                result = await self.brain.process_input(
+                    caption,
+                    source="telegram_photo",
+                    media_parts=media_parts,
+                )
+            except Exception as exc:
+                logger.exception("Error processing photo")
+                await update.message.reply_text(
+                    f"Hit an error analyzing that image: {type(exc).__name__}: {exc}"
+                )
+                return
+            finally:
+                pulse_task.cancel()
+
+        for chunk in _chunk_text(result.reply):
+            await update.message.reply_text(chunk)
+        for approval in result.pending_approvals:
+            await self._send_plugin_approval_card(update, approval)
+        if self._voice_reply_enabled:
+            await self._maybe_send_voice_reply(update, result.reply)
+
     async def _send_plugin_approval_card(self, update: Update, approval: dict[str, Any]) -> None:
         if update.message is None:
             return
@@ -414,6 +634,7 @@ class TheoApp:
 
         buttons = [
             InlineKeyboardButton("✅ Approve", callback_data=f"plugin_approve:{name}"),
+            InlineKeyboardButton("🧪 Dry-Check", callback_data=f"plugin_check:{name}"),
             InlineKeyboardButton("❌ Reject", callback_data=f"plugin_reject:{name}"),
         ]
         if missing_deps:
@@ -467,6 +688,39 @@ class TheoApp:
             plugin_name = data.split(":", 1)[1].strip()
             res = await asyncio.to_thread(self.plugin_manager.approve_plugin, plugin_name)
             await self._handle_approval_result_telegram(query, plugin_name, res)
+
+        elif data.startswith("plugin_check:"):
+            plugin_name = data.split(":", 1)[1].strip()
+            res = await asyncio.to_thread(self.plugin_manager.dry_check_plugin, plugin_name)
+            if res["ok"]:
+                extra = []
+                if res.get("missing_deps"):
+                    extra.append(f"missing deps: {', '.join(res['missing_deps'])}")
+                if res.get("missing_env_vars"):
+                    extra.append(f"unset env: {', '.join(res['missing_env_vars'])}")
+                note = f" ({'; '.join(extra)})" if extra else ""
+                if query.message is not None:
+                    await query.message.reply_text(f"🧪 Dry-check passed for '{plugin_name}'{note}.")
+            else:
+                if query.message is not None:
+                    await query.message.reply_text(
+                        f"🧪 Dry-check failed for '{plugin_name}': {'; '.join(res['errors'])}"
+                    )
+
+        elif data.startswith("undo:"):
+            kind = data.split(":", 1)[1].strip()
+            if kind == "fact":
+                removed = self.memory.undo_last_fact()
+                msg = f"↩️ Removed last fact: {removed['fact']}" if removed else "No facts to undo."
+            elif kind == "rule":
+                removed = self.memory.undo_last_rule()
+                msg = f"↩️ Removed last rule: {removed['rule_text']}" if removed else "No rules to undo."
+            elif kind == "exchange":
+                count = self.memory.undo_last_exchange()
+                msg = f"↩️ Removed last {count} message(s)." if count else "No messages to undo."
+            else:
+                msg = f"Unknown undo action: {kind}"
+            await self._update_approval_message(query, msg)
 
         elif data.startswith("plugin_reject:"):
             plugin_name = data.split(":", 1)[1].strip()
@@ -564,10 +818,15 @@ class TheoApp:
         application.add_handler(CommandHandler("reload_mcp", self.cmd_reload_mcp))
         application.add_handler(CommandHandler("rules", self.cmd_rules))
         application.add_handler(CommandHandler("facts", self.cmd_facts))
+        application.add_handler(CommandHandler("memories", self.cmd_memories))
+        application.add_handler(CommandHandler("undo", self.cmd_undo))
+        application.add_handler(CommandHandler("schedules", self.cmd_schedules))
         application.add_handler(CommandHandler("suggestions", self.cmd_suggestions))
+        application.add_handler(CommandHandler("voice", self.cmd_voice))
         application.add_handler(CommandHandler("voice_reply", self.cmd_voice_reply))
         application.add_handler(CommandHandler("status", self.cmd_status))
         application.add_handler(CallbackQueryHandler(self.handle_callback))
+        application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, self.handle_photo))
         application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, self.handle_voice))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
 
@@ -586,6 +845,7 @@ class TheoApp:
                 self.brain,
                 host=self.settings.voice_host,
                 port=self.settings.voice_port,
+                webhook_secret=self.settings.webhook_secret,
             )
         finally:
             await self.mcp_client.close()
